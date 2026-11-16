@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>@@TITLE@@</title>
+<script src="@@GSAP@@"></script>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; background: #17272a; font-family: sans-serif; }
+#stage { width: @@WIDTH@@px; height: @@HEIGHT@@px; position: relative; overflow: hidden; background: #17272a; color: #fffbed; }
+#presenter {
+  position: absolute; inset: 0; overflow: hidden; z-index: 2;
+  clip-path: inset(var(--crop-top) var(--crop-right) var(--crop-bottom) var(--crop-left) round var(--crop-radius));
+}
+#presenter-media { position: absolute; inset: 0; transform-origin: 0 0; }
+.avatar { width: 100%; height: 100%; position: absolute; inset: 0; object-fit: cover; }
+.card-clip { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
+.panel { position: absolute; left: var(--panel-left); top: 18%; right: var(--panel-right); opacity: 0; }
+.panel h1 { margin: 0 0 52px; font-size: 68px; font-weight: 700; letter-spacing: -2px; }
+.steps { display: grid; gap: 25px; }
+.step { background: #223639; border-left: 5px solid #cbe77b; padding: 22px 33px 26px; border-radius: 0 14px 14px 0; }
+.step strong { display: block; font-size: 38px; color: #dcf399; margin: 0 0 6px; }
+.step span { font-size: 31px; color: #edf2e8; line-height: 1.4; }
+.screen { margin: 0; overflow: hidden; background: #223639; border-radius: 16px; }
+.screen img { display: block; width: 100%; max-height: 500px; object-fit: contain; }
+.portrait .panel { top: 57%; }
+.portrait .panel h1 { font-size: 57px; margin-bottom: 38px; }
+</style>
+</head>
+<body>
+<main id="stage" class="@@ORIENTATION@@" data-composition-id="digital-human" data-width="@@WIDTH@@" data-height="@@HEIGHT@@" data-duration="@@DURATION@@">
+  <div id="presenter" data-layout-allow-overlap>
+    <div id="presenter-media" data-layout-allow-overflow>
+@@VIDEOS@@
+    </div>
+  </div>
+@@AUDIOS@@
+@@CARDS@@
+</main>
+<script>
+const tl = gsap.timeline({paused: true});
+const panelWindows = @@TIMINGS@@;
+const full = {
+  media: {x: 0, y: 0, scale: 1},
+  mask: {"--crop-top": "0px", "--crop-right": "0px", "--crop-bottom": "0px", "--crop-left": "0px", "--crop-radius": "0px"},
+};
+tl.set("#presenter", full.mask, 0);
+tl.set("#presenter-media", full.media, 0);
+function reframe(pose, time, duration) {
+  const motion = {duration, ease: "power2.inOut"};
+  tl.to("#presenter", {...pose.mask, ...motion}, time);
+  tl.to("#presenter-media", {...pose.media, ...motion}, time);
+}
+for (const {id, start, end, enter, exit, moveIn, moveOut, focus, dock} of panelWindows) {
+  const panel = "#" + id + " .panel";
+  if (moveIn) reframe(dock, start, enter);
+  tl.fromTo(panel, {opacity: 0, y: 24},
+    {opacity: 1, y: 0, duration: enter * 0.44, immediateRender: false}, start + enter * (moveIn ? 0.82 : 0));
+  if (focus) {
+    const image = "#" + id + " .screen img";
+    const {at, hold, scale, x, y} = focus;
+    tl.set(image, {transformOrigin: x * 100 + "% " + y * 100 + "%"}, start + at);
+    tl.to(image, {scale, duration: 0.3, ease: "power2.inOut"}, start + at);
+    tl.to(image, {scale: 1, duration: 0.3, ease: "power2.inOut"}, start + hold);
+  }
+  if (exit) {
+    tl.to(panel, {opacity: 0, y: 14, duration: exit * 0.58}, end - exit);
+    if (moveOut) reframe(full, end - exit, exit);
+  }
+}
+tl.set({}, {}, @@DURATION@@);
+window.__timelines = {"digital-human": tl};
+</script>
+</body>
+</html>

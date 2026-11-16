@@ -1,0 +1,18 @@
+{
+  "title": "项目教程",
+  "ratio": "16:9",
+  "presenter_pip": {"ratio": "9:16", "side": "right", "focus": [0.5, 0.42]},
+  "segments": [
+    {"video": "clip-01.mp4", "audio": "clip-01.mp3", "audio_offset": 0}
+  ],
+  "cards": [
+    {
+      "start": 1.5,
+      "end": 4.0,
+      "title": "完成第一步",
+      "rows": [
+        {"title": "操作", "text": "放入本项目的真实操作要点"}
+      ]
+    }
+  ]
+}
