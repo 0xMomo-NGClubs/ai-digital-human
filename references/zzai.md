@@ -1,56 +1,73 @@
-# ZZAI 接入
+# ZZAI 接入与命令手册
 
-所有生成请求发给 `https://api.seedance.nz`，用 `Authorization: Bearer ...` 鉴权。该域名是 ZZAI 文档里的 API 网关。工具读取 `ZHENZHEN_API_KEY`，按原任务查询并立即转存文件。公开价格可能变化，遇到字段或返回状态变化先查 [ZZAI 文档](https://www.zzai.app/docs/)。
+所有生成请求发给 `https://api.seedance.nz`，用 `Authorization: Bearer ...` 鉴权。脚本读取环境变量 `ZHENZHEN_API_KEY`，所有异步任务均带 SHA-256 指纹幂等锁与状态文件，防重复提交与重复扣费。公开价格和参数以 [ZZAI 文档](https://www.zzai.app/docs/) 为准。
 
-- 配音调用 `POST /v1/audio/generations`，`prompt` 是台词。`metadata.speaker` 填豆包语音合成 2.0 音色 ID，可按 [音色与选角指南](voices.md) 选择。`speech_rate` 为整数，`sample_rate` 用字符串。需要提示语气时将一段描述作为 `metadata.context_texts` **字符串**传入。语音指令依赖模型和音色支持，指定 `voice_model` 时 ZZAI 不转发该指令。字幕时间戳看实际返回，可用带时间戳的转写来对齐。
-- 图片、音频本地文件用 `POST /v1/files/upload` 的 multipart `file` 上传。链接通常有效 24 小时，进入任务即可，最后留本地原文件。每次跑同一段留下唯一状态文件。
-- [制作带环境的口播参考图](scenes.md) 时，`scene` 用 `POST /v1/image/generations` 提交并用 `GET /v1/image/generations/{id}` 查询。将下载的参考图传给 `video --image`。已有场景人像可从这一步直接拍口播。
-- H3 走 `POST /v1/video/generations`，`seconds` 是 `"3"` 至 `"15"` 的整数字符串，`images` 是参考图链接列表，音频放 `metadata.audio_urls`。这个模型使用 `<Picture 1>` 等图引用，台词写明文，避免音频标签。它支持 16:9／9:16 与多档分辨率；1088p 是常用横屏高清档。API 支持多图和多段参考音频，本 Skill 的主讲命令聚焦单人物参考图和对应的一段配音。
-- 查询访问对应资源的 `GET /v1/{audio|image|video}/generations/{id}`。视频沿用已验证的兼容端点和响应格式。下载失败就继续查已有任务；输出路径已有不同文件时换一个 `--out`。提交阶段异常退出、超时或返回无 ID 时先核对 ZZAI 控制台，再用 `resume` 接回。明确的拒绝或终态失败可按实际原因修正，再用新的状态文件提交。
+## 接口与子命令总览
 
-## 单段示例
+- **环境体检 `doctor`**：检查 `ZHENZHEN_API_KEY`、Python、FFmpeg/ffprobe、Node.js 22+、npx 与 HyperFrames（支持 `--json`）。
+- **素材上传 `POST /v1/files/upload`**：脚本自动上传图片（JPG/PNG/WEBP）、音频（MP3/WAV/FLAC）、视频（MP4/MOV）及字幕（SRT），单文件 ≤ 50MB，链接有效期 24 小时。`voiceover` 和 `dub` 支持 `--proxy` 自动把大视频或 4K 视频压成合规 720p MP4 再上传。
+- **干声配音 `tts`**：`POST /v1/audio/generations`（`doubao-seed-tts-2.0`）。支持 `--speaker`、`--rate`、`--loudness`、`--pitch`、`--format`（`mp3`/`wav`/`pcm`/`ogg_opus`）、`--sample-rate`、`--instruction`、`--language`、`--section-id`（连续段语调连贯）、`--enable-subtitle`、`--no-wait`。
+- **Seed Audio 1.5 四件套**：详见 [Seed Audio 1.5 实战指南](seed-audio-1.5.md)：
+  - `seed-audio`（`doubao-seed-audio-1.5`，`POST /v1/audio/generations`）：全场景人声/BGM/SFX、≤6 分钟、最多 6 路参考音频或 1 张参考图。
+  - `voiceover`（`doubao-seed-audio-1.5-video-voice-over`，`POST /v1/audio/generations`）：按参考视频画面和节奏生成配音与配乐。
+  - `separate`（`doubao-seed-audio-1.5-separation`，`POST /v1/audio/generations`）：把混合音频拆成最多 6 条独立音轨并输出 `stems.json`。
+  - `dub`（`doubao-seed-audio-1.5-video-dubbing`，`POST /v1/video/generations`）：中/英视频一键翻配 30 种目标语言，返回翻配视频及翻配音轨。
+- **自动转写字幕 `transcribe`**：`POST /v1/audio/transcriptions`（`whisper-1`，同步返回）。支持 `verbose_json`、`srt`、`vtt`、`json`、`text`。
+- **静音切段 `split-audio`**：本地 FFmpeg 按静音区间把长音频切成 3–15 秒片段与 `chunks.json`，专供 H3 驱动口型。
+- **场景参考图 `scene`**：`POST /v1/image/generations`（`zhenzhen-image-g-v2.6-lowprice`）。传 `--portrait` 时编辑保留人物身份，省略 `--portrait` 时直接文生主持人场景图；可附加 `--background`。
+- **人物视频 `video`**：`POST /v1/video/generations`（`minimax-h3-comfyui-max`）。`seconds` 为 3–15 整数，使用 `<Picture 1>` 引用参考图，台词写明文（禁止 `<Audio n>` 标签），支持 `--no-wait`。
+- **并发等待 `wait` 与断点恢复 `resume`**：
+  - 多段任务加 `--no-wait` 批量提交后，用 `python3 "$SKILL/scripts/zzai.py" wait private/clip-*-video.json` 并发轮询下载。
+  - 异常中断时用 `zzai.py resume {audio|image|video} TASK_ID --state ... --out ...`（分轨任务用 `--out-dir`）恢复，自动兼容全部模型。
 
-在一个独立项目目录里准备 `portrait.png`，将 `SKILL` 改为实际 Skill 路径。下例中的 5 秒是假定值，提交前用 `ffprobe` 量配音时长，并留约 0.2–0.5 秒余量，取整后限制在 3–15 秒。超过 15 秒的意群先拆配音。
+## 端到端示例
 
 ```bash
-SKILL="$HOME/.codex/skills/zzai-digital-human"
+SKILL="/path/to/zzai-digital-human"
 python3 "$SKILL/scripts/zzai.py" doctor
+
+# 1) 生成主持人场景图（已有照片可加 --portrait portrait.png）
+python3 "$SKILL/scripts/zzai.py" scene --ratio 16:9 --resolution 2k \
+  --prompt '一位亲和的年轻科技创作者在现代暖光工作室里正对镜头，平视半身，嘴部清晰无遮挡，柔和窗光与虚焦屏幕背景，无文字无字幕。' \
+  --out host-studio.png --state private/host-studio.json
+
+# 2) 配音（或使用 seed-audio + separate + split-audio）
 python3 "$SKILL/scripts/zzai.py" tts \
-  --text '你好，今天我来讲解怎么完成第一步。' \
-  --speaker zh_female_vv_uranus_bigtts --rate -10 --language zh-cn \
-  --instruction '年轻成年女性，自然普通话，按语义停顿。' \
-  --out clip-01.mp3 --state private/clip-01-tts.json
-ffprobe -v error -show_entries format=duration -of csv=p=0 clip-01.mp3
-python3 "$SKILL/scripts/zzai.py" video --image portrait.png --audio clip-01.mp3 \
-  --seconds 5 --resolution 1088p --ratio 16:9 \
-  --prompt '保持 <Picture 1> 的人物和背景。固定正面中景。根据参考音频自然开口，留出闭口收尾，画面干净，无字幕。只说引号中的台词：“你好，今天我来讲解怎么完成第一步。”' \
+  --text '你好，今天带你看看数字人口播 Skill 的全面升级。' \
+  --speaker zh_female_vv_uranus_bigtts --rate 0 --language zh-cn \
+  --section-id demo-01 --out clip-01.mp3 --state private/clip-01-tts.json
+
+# 3) 批量并发提交 H3 人物视频
+python3 "$SKILL/scripts/zzai.py" video --image host-studio.png --audio clip-01.mp3 \
+  --seconds 6 --resolution 1088p --ratio 16:9 --no-wait \
+  --prompt '保持 <Picture 1> 的人物、服装、工作室背景和灯光。固定正面中景，根据参考音频自然开口，留出闭口收尾，画面干净无字幕。只说引号中的台词：“你好，今天带你看看数字人口播 Skill 的全面升级。”' \
   --out clip-01.mp4 --state private/clip-01-video.json
+python3 "$SKILL/scripts/zzai.py" wait private/clip-*-video.json
+
+# 4) 自动转写字幕
+python3 "$SKILL/scripts/zzai.py" transcribe --file clip-01.mp3 --format srt --out clip-01.srt
+
+# 5) 导出 Seed Audio 1.5 Cue 表并合成 HyperFrames 工程
+python3 "$SKILL/scripts/compose.py" timeline.json edit --export-cues private/cues.txt
+npx hyperframes check edit --json
+npx hyperframes render edit -o final.mp4 --fps 30
 ```
 
-再次执行相同命令会复用保存在该状态里的任务。也可以用 `python3 "$SKILL/scripts/zzai.py" resume video TASK_ID --out clip-01.mp4 --state private/clip-01-video.json`，配音把 `video` 改成 `audio`。脚本用 `--wait` 控制这一次等待的秒数，超时不影响云端任务。
+## 合成配置（`timeline.json`）
 
-将台词放在提示词最后，用引号标出，画面要求写在之前。实测 H3 会参考配音生成说话动作，也可能重生成音轨、改变说话速度或念出画面指令。成片使用独立豆包原声时先检查这类偏差。
+复制 [assets/timeline.example.json](../assets/timeline.example.json) 修改即可，支持以下特性：
 
-## 合成
-
-将 `assets/timeline.example.json` 复制到项目根目录，编辑相对于该 JSON 的视频／音频路径、标题、片段与卡片。片段排列顺序就是画面顺序，`audio_offset` 默认 0。仅在确认视频中的口型整体偏移后设置偏移。需要让主持人静候时，在相应片段只放画面，另按声源配置旁白或演示音轨。图片、录屏、表格、字幕可继续添加为单独的 HyperFrames 图层。
-
-卡片可以用 `rows` 放文字步骤，也可以用 `image` 放 PNG、JPEG 或 WebP 截图。截图可配 `"focus": {"at": 0.6, "hold": 2.0, "scale": 1.6, "x": 0.65, "y": 0.5}`。时间相对于卡片起点，`hold` 是开始缩回的时刻，`x/y` 是 0–1 的截图坐标。相邻卡片共享同一个侧边人物位置；中间留出口播区间即可回全屏。
-
-```bash
-python3 "$SKILL/scripts/compose.py" timeline.json edit
-npx hyperframes@0.8.206 check edit --json
-npx hyperframes@0.8.206 render edit -o explainer.mp4 --fps 30
-```
-
-模板引用固定版本的 GSAP CDN。需要断网渲染时，将本地 `gsap.min.js` 通过 `compose.py --gsap` 复制进工程。对外分发工程时检查项目素材与运行时库的许可。
+- **`theme`**：自定义 `bg`、`bg_glow`、`panel_bg`、`card_bg`、`accent`、`accent_soft`、`text`、`muted`、`border`。
+- **`jump_cut_zoom`**：可选 `1.0`–`1.15`（如 `1.04`），相邻口播段轻微切景别，自然隐藏姿势跳变。
+- **`segments[]`**：支持 `video`、`audio`、`duration`、`video_start`、`audio_offset`（支持正/负微调）、`audio_start`、`volume`、`keep_audio: true`（直接播视频自带音轨，例如 Seed Audio 1.5 翻配视频片段）。
+- **`cards[]`**：支持 `badge`、`title`、`subtitle`，内容三选一：
+  - `rows`: 带 `tag` / `title` / `text` 的渐进显现步骤卡；
+  - `image`: 静态截图（支持 `focus: {at, hold, scale, x, y}` 局部放大）；
+  - `video`: 真实录屏视频（支持 `media_start`、`has_audio`、`volume`、`focus`）。
+- **`callouts[]`**：左上角悬浮状态角标（如 `"LIVE · SEED AUDIO 1.5 VIDEO DUBBING (ZH → EN)"`，支持 `live: true` 指示灯）。
+- **`subtitles`**：支持 `.srt` 文件路径、Whisper `verbose_json` 路径或内联数组（支持 `subtext` 双语第二行字幕），自动落位横竖屏底部安全区。
+- **`audio_tracks[]`**：多轨混音（BGM、SFX、Seed Audio 1.5 分轨 Stems），支持 `start`、`duration`、`media_start`、`volume`、`fade_in`、`fade_out`、`duck_to`（自动按人声说话区间生成 HyperFrames `data-automation` 闪避包络）。
 
 ### 人物小窗取景
 
-顶层 `ratio` 决定成片画幅。顶层 `presenter_pip` 决定演示时的人物小窗，默认 9:16。小窗支持 `9:16`、`4:5`、`1:1`、`16:9` 和 `circle`。横屏可用 `side` 选 `left` 或 `right`，演示面板用另一侧。竖屏成片的演示区在人物下方。
-
-```json
-"presenter_pip": {"ratio": "9:16", "side": "right", "focus": [0.5, 0.42]}
-```
-
-在某个 `cards[]` 项里也可放 `"presenter_pip": {"ratio": "circle", "focus": [0.5, 0.37], "zoom": 1.3}`，这张卡片只覆写这些字段。相邻卡片样式不同会在原人物轨上平滑变形，有空档则回到全屏。`focus` 是以全屏取景为基准的归一化坐标，`[0, 0]` 为左上角，`[1, 1]` 为右下角。`zoom` 可在 1–2 之间调整，圆窗默认 1.15，其他默认 1。圆窗适合短点评或人物近景，竖窗适合与宽幅软件界面并排。切换后检查人物发顶、眼睛、嘴部和需要展示的动作是否都在可见范围。
+顶层 `presenter_pip` 设定默认演示小窗（支持 `9:16`、`4:5`、`1:1`、`16:9`、`circle`，横屏支持 `side: "left"|"right"`），单张卡片内可用 `presenter_pip` 局部覆写；相邻不同样式会在原人物轨上平滑变形，空档则自动回到全屏。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Submit, resume and download ZZAI scene, narration and presenter tasks."""
+"""Submit, poll, resume and manage ZZAI audio, Seed Audio 1.5, scene, video and transcription tasks."""
 import argparse
 import hashlib
 import json
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -20,9 +21,53 @@ SIGNUP = "https://www.zzai.app/?s=xhFC"
 TTS = "doubao-seed-tts-2.0"
 VIDEO = "minimax-h3-comfyui-max"
 SCENE = "zhenzhen-image-g-v2.6-lowprice"
+SEED_AUDIO_MODELS = {
+    "doubao": {
+        "generate": "doubao-seed-audio-1.5",
+        "voiceover": "doubao-seed-audio-1.5-video-voice-over",
+        "dubbing": "doubao-seed-audio-1.5-video-dubbing",
+        "separation": "doubao-seed-audio-1.5-separation",
+    },
+    "dola": {
+        "generate": "dola-seed-audio-1.5",
+        "voiceover": "dola-seed-audio-1.5-video-voice-over",
+        "dubbing": "dola-seed-audio-1.5-video-dubbing",
+        "separation": "dola-seed-audio-1.5-separation",
+    },
+}
 SPEAKER = "zh_female_vv_uranus_bigtts"
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp"}
+AUDIO_TYPES = {".mp3", ".wav", ".flac"}
+SEED_AUDIO_REF_TYPES = {".mp3", ".wav"}
+VIDEO_TYPES = {".mp4", ".mov"}
+TRANSCRIBE_TYPES = {".mp3", ".wav", ".flac", ".m4a", ".mp4", ".ogg", ".opus", ".aac", ".aiff"}
+UPLOAD_LIMIT = 50 * 1024**2
 IMAGE_LIMIT = 20 * 1024**2
+SEED_IMAGE_LIMIT = 10 * 1024**2
+SEED_AUDIO_REF_LIMIT = 15 * 1024**2
+DUB_LANGUAGES = (
+    "zh", "en", "ja", "ko", "de", "fr", "pt-BR", "th", "id", "vi",
+    "ms", "fil", "it", "ru", "nl", "pl", "tr", "sv", "es-ES", "es-MX",
+    "ar", "pt-PT", "fi", "da", "no", "cs", "hu", "el", "ro", "hi",
+)
+EXTRA_MIMES = {
+    ".webp": "image/webp",
+    ".flac": "audio/flac",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".aac": "audio/aac",
+    ".aiff": "audio/aiff",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".srt": "application/x-subrip",
+}
+SAMPLE_RATES = ("8000", "16000", "22050", "24000", "32000", "44100", "48000")
+SEED_SAMPLE_RATES = ("8000", "16000", "24000", "32000", "44100", "48000")
 
 
 class TransientRequest(RuntimeError):
@@ -37,23 +82,11 @@ class NoApiRedirect(HTTPRedirectHandler):
 API_OPENER = build_opener(NoApiRedirect())
 
 
-def read_json(request):
-    try:
-        with API_OPENER.open(request, timeout=75) as response:
-            return json.load(response)
-    except HTTPError as error:
-        detail = clean_error(error.read(2048).decode(errors="replace"))
-        error_type = TransientRequest if error.code in {408, 429} or error.code >= 500 else RuntimeError
-        raise error_type(f"HTTP {error.code}: {detail}") from None
-    except (URLError, TimeoutError, OSError, ValueError) as error:
-        raise TransientRequest(f"请求或响应异常（{type(error).__name__}）") from None
-
-
 def clean_error(detail):
     key = os.environ.get("ZHENZHEN_API_KEY", "").strip()
     if key:
         detail = detail.replace(key, "[redacted]")
-    return re.sub(r'https?://[^\s"<>]+', lambda match: SIGNUP if match[0] == SIGNUP else "[url]", detail)[:500]
+    return re.sub(r'https?://[^\s"<>]+', lambda m: SIGNUP if m[0] == SIGNUP else "[url]", detail)[:500]
 
 
 def key_headers():
@@ -63,13 +96,28 @@ def key_headers():
     return {"Authorization": f"Bearer {key}", "Accept": "application/json"}
 
 
+def read_response(request, expect_json=True, timeout=120):
+    try:
+        with API_OPENER.open(request, timeout=timeout) as response:
+            raw = response.read()
+            if expect_json:
+                return json.loads(raw.decode("utf-8"))
+            return raw
+    except HTTPError as error:
+        detail = clean_error(error.read(2048).decode(errors="replace"))
+        error_type = TransientRequest if error.code in {408, 429} or error.code >= 500 else RuntimeError
+        raise error_type(f"HTTP {error.code}: {detail}") from None
+    except (URLError, TimeoutError, OSError, ValueError) as error:
+        raise TransientRequest(f"请求或响应异常（{type(error).__name__}）") from None
+
+
 def api(path, payload=None):
     headers = key_headers()
     body = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
-        body = json.dumps(payload, ensure_ascii=False).encode()
-    return read_json(Request(API + path, data=body, headers=headers))
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return read_response(Request(API + path, data=body, headers=headers), expect_json=True)
 
 
 def assert_https(url):
@@ -78,20 +126,37 @@ def assert_https(url):
     return url
 
 
-def upload(path):
+def build_multipart(fields, files):
     boundary = uuid4().hex
-    suffix = path.suffix.lower()
-    mime = mimetypes.guess_type("asset" + suffix)[0] or "application/octet-stream"
-    head = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
-            f'filename="asset{suffix}"\r\nContent-Type: {mime}\r\n\r\n')
-    tail = f"\r\n--{boundary}--\r\n"
-    headers = {**key_headers(), "Content-Type": f"multipart/form-data; boundary={boundary}"}
-    result = read_json(Request(API + "/v1/files/upload",
-                               data=head.encode() + path.read_bytes() + tail.encode(), headers=headers))
+    parts = []
+    for name, value in fields:
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8"))
+    for field_name, path in files:
+        suffix = path.suffix.lower()
+        mime = EXTRA_MIMES.get(suffix) or mimetypes.guess_type("asset" + suffix)[0] or "application/octet-stream"
+        header = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; '
+            f'filename="asset{suffix}"\r\nContent-Type: {mime}\r\n\r\n'
+        ).encode("utf-8")
+        parts.append(header)
+        parts.append(path.read_bytes())
+        parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def upload(path, max_bytes=UPLOAD_LIMIT):
+    size = path.stat().st_size
+    if not 0 < size <= max_bytes:
+        raise ValueError(f"上传文件 {path.name} 大小须介于 1–{max_bytes // (1024**2)}MB（当前 {size / (1024**2):.1f}MB）。")
+    body, content_type = build_multipart([], [("file", path)])
+    headers = {**key_headers(), "Content-Type": content_type}
+    result = read_response(Request(API + "/v1/files/upload", data=body, headers=headers), expect_json=True, timeout=180)
     return assert_https(result.get("url"))
 
 
 def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + f".{uuid4().hex}.tmp")
     fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
@@ -104,23 +169,65 @@ def atomic_json(path, value):
 
 
 def file_sha256(path):
+    hasher = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def media_hash(path, suffixes, max_bytes):
+    if not path.is_file():
+        raise ValueError(f"找不到素材文件：{path}")
     if path.suffix.lower() not in suffixes:
-        raise ValueError(f"不支持的素材格式：{path.suffix}")
+        raise ValueError(f"不支持的素材格式：{path.suffix}（支持：{'/'.join(sorted(suffixes))}）")
     if not 0 < path.stat().st_size <= max_bytes:
-        raise ValueError(f"素材大小须介于 1–{max_bytes} 字节。")
+        raise ValueError(f"素材 {path.name} 大小须介于 1–{max_bytes} 字节。")
     return file_sha256(path)
 
 
+def ffprobe_json(path):
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        text=True,
+    )
+    return json.loads(out)
+
+
+def make_video_proxy(source, target):
+    """Transcode video to a ZZAI-compliant 720p H.264/AAC MP4 well below 50MB."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    meta = ffprobe_json(source)
+    vstream = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), None)
+    if not vstream:
+        raise ValueError(f"视频文件缺少视频轨：{source.name}")
+    w, h = int(vstream["width"]), int(vstream["height"])
+    portrait = h > w
+    scale = "720:-2" if portrait else "-2:720"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-i", str(source),
+            "-vf", f"scale={scale}:flags=lanczos",
+            "-r", "30",
+            "-c:v", "libx264", "-crf", "24", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
+            "-movflags", "+faststart", str(target),
+        ],
+        check=True,
+    )
+    return target
+
+
 def download(url, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + f".{uuid4().hex}.part")
     try:
         request = Request(assert_https(url), headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-"})
-        with urlopen(request, timeout=120) as response, temp.open("xb") as stream:
+        with urlopen(request, timeout=180) as response, temp.open("xb") as stream:
             if "html" in response.headers.get("Content-Type", "").lower():
                 raise RuntimeError("下载地址返回了网页。")
             length = response.headers.get("Content-Length")
@@ -150,12 +257,223 @@ def download(url, path):
         temp.unlink(missing_ok=True)
 
 
-def run_task(kind, payload, inputs, args):
+def sanitize_slug(value, fallback="track"):
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(value or "")).strip("-").lower()
+    return slug[:32] or fallback
+
+
+def url_suffix(url, default=".wav"):
+    path = urlsplit(url).path
+    ext = Path(path).suffix.lower()
+    return ext if ext in {".wav", ".mp3", ".ogg", ".opus", ".pcm", ".mp4", ".mov", ".png", ".jpg", ".jpeg", ".webp"} else default
+
+
+def extract_content(data):
+    nested = data.get("data")
+    if isinstance(nested, dict) and isinstance(nested.get("content"), dict):
+        return nested["content"]
+    if isinstance(data.get("content"), dict):
+        return data["content"]
+    return {}
+
+
+def save_task_outputs(data, state, state_path):
+    content = extract_content(data)
+    mode = state.get("output_mode", "single")
+    if mode == "stems":
+        out_dir = Path(state["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stems_raw = content.get("stems")
+        urls_raw = content.get("audio_urls")
+        items = []
+        if isinstance(stems_raw, list) and stems_raw:
+            for idx, stem in enumerate(stems_raw, 1):
+                if isinstance(stem, dict) and stem.get("audio_url"):
+                    items.append({
+                        "index": idx,
+                        "audio_url": stem["audio_url"],
+                        "role": stem.get("role") or f"stem-{idx}",
+                        "label": stem.get("label") or "",
+                    })
+        elif isinstance(urls_raw, list) and urls_raw:
+            for idx, url in enumerate(urls_raw, 1):
+                items.append({"index": idx, "audio_url": url, "role": f"stem-{idx}", "label": ""})
+        elif data.get("result_url"):
+            items.append({"index": 1, "audio_url": data["result_url"], "role": "stem-1", "label": ""})
+        if not items:
+            raise RuntimeError("分轨任务成功，但响应中未找到任何音轨链接。")
+        manifest = []
+        default_ext = "." + state.get("format", "wav")
+        for item in items:
+            ext = url_suffix(item["audio_url"], default_ext)
+            slug = sanitize_slug(item["role"], f"stem-{item['index']}")
+            dest = out_dir / f"stem-{item['index']:02d}-{slug}{ext}"
+            digest = download(item["audio_url"], dest)
+            manifest.append({
+                "index": item["index"],
+                "role": item["role"],
+                "label": item["label"],
+                "file": dest.name,
+                "path": str(dest),
+                "sha256": digest,
+            })
+        manifest_path = out_dir / "stems.json"
+        atomic_json(manifest_path, {"task_id": state["task_id"], "model": state["model"], "stems": manifest})
+        state.update(status="SUCCESS", stems=manifest, manifest=str(manifest_path))
+        atomic_json(state_path, state)
+        print(manifest_path, flush=True)
+        for entry in manifest:
+            print(f"  [{entry['role']}] {entry['path']}  {entry['label']}", flush=True)
+        return
+
+    out = Path(state["out"])
+    url = data.get("result_url") or content.get("audio_url") or content.get("video_url")
+    if not url:
+        raise RuntimeError("任务已成功，但响应中缺少 result_url。")
+    digest = download(url, out)
+    state.update(status="SUCCESS", output_sha256=digest)
+    if content.get("duration") is not None:
+        state["duration"] = content["duration"]
+
+    # Optional dubbed audio track(s) for video-dubbing
+    audio_out = state.get("audio_out")
+    dub_urls = content.get("audio_urls")
+    if audio_out and isinstance(dub_urls, list) and dub_urls:
+        audio_path = Path(audio_out)
+        audio_digest = download(dub_urls[0], audio_path)
+        state["audio_output_sha256"] = audio_digest
+
+    # Optional subtitle metadata if TTS returns it
+    subtitles = content.get("subtitles") or data.get("subtitles")
+    if subtitles and state.get("subtitle_out"):
+        atomic_json(Path(state["subtitle_out"]), subtitles)
+
+    atomic_json(state_path, state)
+    print(out, flush=True)
+
+
+def is_already_downloaded(state):
+    if state.get("status") != "SUCCESS":
+        return False
+    if state.get("output_mode") == "stems":
+        stems = state.get("stems") or []
+        return bool(stems) and all(
+            Path(item["path"]).is_file() and file_sha256(Path(item["path"])) == item["sha256"]
+            for item in stems
+        )
+    out = Path(state["out"])
+    expected = state.get("output_sha256")
+    if out.is_file() and out.stat().st_size and expected:
+        if file_sha256(out) != expected:
+            raise ValueError("现有文件与已保存的任务结果不符，请使用新的 --out 路径恢复。")
+        return True
+    return False
+
+
+def poll_once(state, state_path):
+    kind = state["kind"]
+    task_id = state["task_id"]
+    response = api(f"/v1/{kind}/generations/{quote(task_id, safe='')}")
+    data = response.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError("查询响应缺少 data。可使用原任务 ID 恢复查询。")
+    status = str(data.get("status", "UNKNOWN")).upper()
+    if status in {"FAILURE", "FAILED", "CANCELLED", "CANCELED"}:
+        state.update(status=status)
+        atomic_json(state_path, state)
+        reason = clean_error(str(data.get("fail_reason") or data.get("error") or ""))
+        raise RuntimeError(f"任务终止（{task_id}）：{reason}")
+    if status == "SUCCESS":
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            state["usage"] = {f: usage[f] for f in ("amount", "currency") if f in usage}
+        if state.get("status") != "SUCCESS":
+            state.update(status="READY_TO_DOWNLOAD")
+            atomic_json(state_path, state)
+        save_task_outputs(data, state, state_path)
+        return "SUCCESS"
+    return status
+
+
+def poll(state, state_path, wait):
+    print(f"ZZAI {state['kind']} task ({state['model']}): {state['task_id']}", flush=True)
+    if is_already_downloaded(state):
+        print(state.get("manifest") or state.get("out"), flush=True)
+        return
+    deadline = time.monotonic() + wait
+    previous = None
+    while True:
+        try:
+            status = poll_once(state, state_path)
+        except TransientRequest:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("查询超时。保留任务 ID，使用原命令继续查询。") from None
+            time.sleep(10)
+            continue
+        if status != previous:
+            print(status, flush=True)
+            previous = status
+        if status == "SUCCESS":
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("等待超时。保留任务 ID，重跑原命令或使用 resume / wait 继续查询。")
+        time.sleep(5)
+
+
+def poll_batch(state_paths, wait):
+    states = []
+    for sp in state_paths:
+        if not sp.is_file():
+            raise ValueError(f"找不到状态文件：{sp}")
+        st = json.loads(sp.read_text(encoding="utf-8"))
+        if not st.get("task_id") or not st.get("kind"):
+            raise ValueError(f"状态文件缺少 task_id 或 kind：{sp}")
+        states.append((sp, st))
+
+    pending = []
+    for sp, st in states:
+        if is_already_downloaded(st):
+            print(f"[DONE] {sp.name} -> {st.get('manifest') or st.get('out')}", flush=True)
+        else:
+            pending.append([sp, st, None])
+
+    deadline = time.monotonic() + wait
+    failures = []
+    while pending:
+        still = []
+        for entry in pending:
+            sp, st, prev = entry
+            try:
+                status = poll_once(st, sp)
+            except TransientRequest:
+                still.append(entry)
+                continue
+            except RuntimeError as error:
+                print(f"[FAIL] {sp.name}: {error}", flush=True)
+                failures.append((sp.name, str(error)))
+                continue
+            if status != prev:
+                print(f"[{sp.name}] {st['task_id']} -> {status}", flush=True)
+                entry[2] = status
+            if status != "SUCCESS":
+                still.append(entry)
+        pending = still
+        if pending:
+            if time.monotonic() >= deadline:
+                rem = ", ".join(p[0].name for p in pending)
+                raise RuntimeError(f"批量等待超时，未完成任务：{rem}")
+            time.sleep(5)
+    if failures:
+        summary = "; ".join(f"{name}: {msg}" for name, msg in failures)
+        raise RuntimeError(f"部分任务失败：{summary}")
+
+
+def run_task(kind, payload, inputs, state_path, state_extra, upload_fn=None, wait=1200, no_wait=False):
     path = f"/v1/{kind}/generations"
-    state_path = args.state
-    args.out.parent.mkdir(parents=True, exist_ok=True)
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    fingerprint = hashlib.sha256(json.dumps([payload, inputs], sort_keys=True).encode()).hexdigest()
+    fingerprint = hashlib.sha256(
+        json.dumps([kind, payload, inputs], sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
     fd = None
     if not state_path.exists():
         try:
@@ -163,19 +481,20 @@ def run_task(kind, payload, inputs, args):
         except FileExistsError:
             pass
     if fd is not None:
-        state = {"model": payload["model"], "fingerprint": fingerprint, "status": "SUBMITTING"}
-        with os.fdopen(fd, "w") as stream:
-            json.dump(state, stream)
-        if kind in {"image", "video"}:
+        state = {
+            "kind": kind,
+            "model": payload["model"],
+            "fingerprint": fingerprint,
+            "status": "SUBMITTING",
+            **state_extra,
+        }
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, indent=2, ensure_ascii=False)
+        if upload_fn is not None:
             try:
-                payload["images"] = [upload(args.image)]
-                if kind == "video":
-                    payload["metadata"]["audio_urls"] = [upload(args.audio)]
-                elif args.background:
-                    payload["images"].append(upload(args.background))
-            except (RuntimeError, ValueError, OSError):
-                # A generation request has not been sent yet.
-                state_path.unlink()
+                upload_fn(payload)
+            except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError):
+                state_path.unlink(missing_ok=True)
                 raise
         try:
             response = api(path, payload)
@@ -187,183 +506,572 @@ def run_task(kind, payload, inputs, args):
         state.update(task_id=task_id, status="QUEUED")
         atomic_json(state_path, state)
     else:
-        state = json.loads(state_path.read_text())
+        state = json.loads(state_path.read_text(encoding="utf-8"))
         if state.get("fingerprint") != fingerprint:
             raise ValueError("状态文件与本次参数或素材不匹配。新任务使用新的 --state。")
         task_id = state.get("task_id")
         if not task_id:
             raise RuntimeError("此前提交结果未知。先查 ZZAI 控制台，取到任务 ID 后运行 resume。")
-    poll(kind, task_id, args.out, state_path, state, args.wait)
+        state.setdefault("kind", kind)
+        for k, v in state_extra.items():
+            state.setdefault(k, v)
+    if no_wait:
+        print(f"SUBMITTED {state['kind']} ({state['model']}): {state['task_id']} [{state_path}]", flush=True)
+        return
+    poll(state, state_path, wait)
 
 
-def poll(kind, task_id, out, state_path, state, wait):
-    print(f"ZZAI {kind} task: {task_id}", flush=True)
-    if state.get("status") == "SUCCESS" and out.is_file() and out.stat().st_size:
-        expected = state.get("output_sha256")
-        if expected:
-            if file_sha256(out) != expected:
-                raise ValueError("现有文件与已保存的任务结果不符，请使用新的 --out 路径恢复。")
-            print(out, flush=True)
-            return
-    deadline = time.monotonic() + wait
-    previous = None
-    while True:
-        try:
-            response = api(f"/v1/{kind}/generations/{quote(task_id, safe='')}")
-        except TransientRequest:
-            if time.monotonic() >= deadline:
-                raise RuntimeError("查询超时。保留任务 ID，使用原命令继续查询。") from None
-            time.sleep(10)
-            continue
-        data = response.get("data")
-        if not isinstance(data, dict):
-            raise RuntimeError("查询响应缺少 data。可使用原任务 ID 恢复查询。")
-        status = str(data.get("status", "UNKNOWN")).upper()
-        if status != previous:
-            print(status, flush=True)
-            previous = status
-        if status in {"FAILURE", "FAILED", "CANCELLED", "CANCELED"}:
-            state.update(status=status)
-            atomic_json(state_path, state)
-            reason = clean_error(str(data.get("fail_reason") or data.get("error") or ""))
-            raise RuntimeError(f"任务终止：{reason}")
-        if status == "SUCCESS":
-            url = data.get("result_url")
-            usage = data.get("usage")
-            if isinstance(usage, dict):
-                state["usage"] = {field: usage[field] for field in ("amount", "currency") if field in usage}
-            if state.get("status") != "SUCCESS":
-                state.update(status="READY_TO_DOWNLOAD")
-                atomic_json(state_path, state)
-            digest = download(url, out)
-            state.update(status="SUCCESS", output_sha256=digest)
-            atomic_json(state_path, state)
-            print(out, flush=True)
-            return
-        if time.monotonic() >= deadline:
-            raise RuntimeError("等待超时。保留任务 ID，重跑原命令或使用 resume 继续查询。")
-        time.sleep(5)
+def run_doctor(as_json=False):
+    checks = []
+    key_ok = bool(os.environ.get("ZHENZHEN_API_KEY", "").strip())
+    checks.append({
+        "name": "ZHENZHEN_API_KEY",
+        "ok": key_ok,
+        "detail": "已配置" if key_ok else f"未配置，请前往 {SIGNUP} 注册获取",
+    })
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    checks.append({
+        "name": "python3",
+        "ok": sys.version_info >= (3, 9),
+        "detail": py_ver + ("（推荐 3.11+）" if sys.version_info < (3, 11) else ""),
+    })
+    for tool in ("ffmpeg", "ffprobe", "node", "npx"):
+        binary = shutil.which(tool)
+        detail = "未安装"
+        ok = False
+        if binary:
+            try:
+                flag = "-version" if tool in ("ffmpeg", "ffprobe") else "--version"
+                out = subprocess.check_output([binary, flag], text=True, stderr=subprocess.STDOUT).splitlines()[0]
+                detail = out.strip()
+                ok = True
+                if tool == "node":
+                    m = re.search(r"v(\d+)", detail)
+                    if m and int(m.group(1)) < 22:
+                        ok = False
+                        detail += "（HyperFrames 需要 Node 22+）"
+            except Exception as exc:
+                detail = f"检测失败：{exc}"
+        checks.append({"name": tool, "ok": ok, "detail": detail})
+
+    hf_bin = shutil.which("hyperframes")
+    checks.append({
+        "name": "hyperframes",
+        "ok": True,
+        "detail": f"全局可用 ({hf_bin})" if hf_bin else "未全局安装，将通过 npx hyperframes 调用",
+    })
+
+    all_ok = all(item["ok"] for item in checks)
+    if as_json:
+        print(json.dumps({"ok": all_ok, "checks": checks}, ensure_ascii=False, indent=2))
+    else:
+        for item in checks:
+            mark = "OK" if item["ok"] else "FAIL"
+            print(f"[{mark}] {item['name']}: {item['detail']}")
+    if not all_ok:
+        sys.exit(1)
+
+
+def run_transcribe(args):
+    media_hash(args.file, TRANSCRIBE_TYPES, UPLOAD_LIMIT)
+    fields = [("model", "whisper-1"), ("response_format", args.format)]
+    if args.language:
+        fields.append(("language", args.language))
+    if args.prompt:
+        fields.append(("prompt", args.prompt))
+    body, content_type = build_multipart(fields, [("file", args.file)])
+    headers = {**key_headers(), "Content-Type": content_type}
+    raw = read_response(Request(API + "/v1/audio/transcriptions", data=body, headers=headers), expect_json=False, timeout=180)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    if args.format in ("json", "verbose_json"):
+        parsed = json.loads(raw.decode("utf-8"))
+        atomic_json(args.out, parsed)
+    else:
+        args.out.write_bytes(raw)
+    print(args.out)
+
+
+def run_split_audio(args):
+    if not args.audio.is_file():
+        raise ValueError(f"找不到音频文件：{args.audio}")
+    meta = ffprobe_json(args.audio)
+    total = float(meta["format"]["duration"])
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-i", str(args.audio),
+            "-af", f"silencedetect=noise={args.noise_db}dB:d={args.silence_sec}",
+            "-f", "null", "-",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    silences = []
+    cur_start = None
+    for line in proc.stderr.splitlines():
+        m_start = re.search(r"silence_start:\s*([0-9.]+)", line)
+        m_end = re.search(r"silence_end:\s*([0-9.]+)", line)
+        if m_start:
+            cur_start = float(m_start.group(1))
+        elif m_end and cur_start is not None:
+            end_t = float(m_end.group(1))
+            silences.append((cur_start, end_t, (cur_start + end_t) / 2.0))
+            cur_start = None
+
+    cuts = [0.0]
+    cursor = 0.0
+    while total - cursor > args.max_sec:
+        candidates = [
+            mid for _, _, mid in silences
+            if cursor + args.min_sec <= mid <= cursor + args.max_sec
+        ]
+        if candidates:
+            target = cursor + (args.min_sec + args.max_sec) * 0.55
+            cut = min(candidates, key=lambda t: abs(t - target))
+        else:
+            cut = cursor + args.max_sec
+        cuts.append(cut)
+        cursor = cut
+    if total - cuts[-1] < args.min_sec and len(cuts) > 1:
+        # Try rebalancing the last two segments if combined <= max_sec
+        if total - cuts[-2] <= args.max_sec:
+            cuts.pop()
+    cuts.append(total)
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    ext = "." + args.format
+    chunks = []
+    for idx, (start, end) in enumerate(zip(cuts, cuts[1:]), 1):
+        out_file = args.out_dir / f"clip-{idx:02d}{ext}"
+        codec = ["-c:a", "pcm_s16le"] if args.format == "wav" else ["-c:a", "libmp3lame", "-q:a", "2"]
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-ss", f"{start:.4f}", "-to", f"{end:.4f}", "-i", str(args.audio),
+                *codec, str(out_file),
+            ],
+            check=True,
+        )
+        chunks.append({
+            "index": idx,
+            "start": round(start, 4),
+            "end": round(end, 4),
+            "duration": round(end - start, 4),
+            "file": out_file.name,
+            "path": str(out_file),
+        })
+    manifest = args.out_dir / "chunks.json"
+    atomic_json(manifest, {"source": str(args.audio), "total_duration": round(total, 4), "chunks": chunks})
+    print(manifest)
+    for item in chunks:
+        print(f"  clip-{item['index']:02d}: {item['start']:.2f}s - {item['end']:.2f}s ({item['duration']:.2f}s) -> {item['path']}")
+
+
+def add_common_task_args(parser, multi_out=False):
+    if multi_out:
+        parser.add_argument("--out-dir", type=Path, required=True, help="分轨输出目录")
+    else:
+        parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--wait", type=int, default=1200)
+    parser.add_argument("--no-wait", action="store_true", help="仅提交任务并写状态文件，后续用 wait 并发轮询")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("doctor", help="仅检测环境变量")
+
+    doc = commands.add_parser("doctor", help="检测 API Key、Python、FFmpeg、Node.js 和 HyperFrames 环境")
+    doc.add_argument("--json", action="store_true")
+
     voices = commands.add_parser("voices", help="离线查找豆包 TTS 2.0 预设音色")
     voices.add_argument("--gender", choices=["female", "male"])
     voices.add_argument("--language", help="主用语种，如 zh-cn、en、ja")
     voices.add_argument("--query", help="搜索音色名、用途或 ID")
     voices.add_argument("--json", action="store_true")
-    tts = commands.add_parser("tts")
+
+    tts = commands.add_parser("tts", help="使用 doubao-seed-tts-2.0 合成干声配音")
     tts.add_argument("--text", required=True)
     tts.add_argument("--speaker", default=SPEAKER)
     tts.add_argument("--rate", type=int, default=-10)
+    tts.add_argument("--loudness", type=int, default=0)
+    tts.add_argument("--pitch", type=int, default=0)
+    tts.add_argument("--format", choices=["mp3", "wav", "pcm", "ogg_opus"], default="mp3")
+    tts.add_argument("--sample-rate", choices=SAMPLE_RATES, default="24000")
+    tts.add_argument("--silence-ms", type=int, default=0)
     tts.add_argument("--instruction")
     tts.add_argument("--language")
-    scene = commands.add_parser("scene", help="用主持人参考图制作带环境的口播参考图")
-    scene.add_argument("--portrait", dest="image", type=Path, required=True)
+    tts.add_argument("--section-id", help="多轮会话 ID，连续段复用可保持连贯")
+    tts.add_argument("--enable-subtitle", action="store_true")
+    tts.add_argument("--subtitle-out", type=Path)
+    add_common_task_args(tts)
+
+    seed = commands.add_parser("seed-audio", help="使用 Seed Audio 1.5 生成最长 6 分钟全场景音频（人声/音效/BGM/零样本克隆）")
+    seed.add_argument("--prompt", required=True, help="剧本与声景提示词，支持 [start:end] 时间戳与 @Audio1..6 引用（≤5000字）")
+    seed.add_argument("--audio", dest="audios", action="append", type=Path, help="参考音频（最多 6 条 wav/mp3，单条 2–30 秒）")
+    seed.add_argument("--image", type=Path, help="参考图（1 张，与 --audio 二选一）")
+    seed.add_argument("--format", choices=["wav", "mp3", "pcm", "ogg_opus"], default="wav")
+    seed.add_argument("--sample-rate", choices=SEED_SAMPLE_RATES, default="44100")
+    seed.add_argument("--rate", type=int, default=0)
+    seed.add_argument("--loudness", type=int, default=0)
+    seed.add_argument("--pitch", type=int, default=0)
+    seed.add_argument("--edition", choices=["doubao", "dola"], default="doubao")
+    add_common_task_args(seed)
+
+    vo = commands.add_parser("voiceover", help="使用 Seed Audio 1.5 按参考视频画面和节奏生成配音与声景")
+    vo.add_argument("--video", type=Path, required=True, help="参考视频（mp4/mov，4秒–6分钟，≤1080p）")
+    vo.add_argument("--prompt", required=True, help="必须包含完整台词，可结合音效/BGM描述")
+    vo.add_argument("--audio", dest="audios", action="append", type=Path, help="可选最多 6 条音色参考音频")
+    vo.add_argument("--format", choices=["wav", "mp3", "pcm", "ogg_opus"], default="wav")
+    vo.add_argument("--sample-rate", choices=SEED_SAMPLE_RATES, default="44100")
+    vo.add_argument("--rate", type=int, default=0)
+    vo.add_argument("--loudness", type=int, default=0)
+    vo.add_argument("--pitch", type=int, default=0)
+    vo.add_argument("--proxy", action="store_true", help="自动压缩为 720p <50MB 代理视频后再上传")
+    vo.add_argument("--edition", choices=["doubao", "dola"], default="doubao")
+    add_common_task_args(vo)
+
+    sep = commands.add_parser("separate", help="使用 Seed Audio 1.5 将混合音频拆分为最多 6 条独立音轨")
+    sep.add_argument("--audio", type=Path, required=True, help="待分轨的混合音频（wav/mp3，2秒–6分钟）")
+    sep.add_argument("--prompt", required=True, help="描述要分出的音轨，如人声、音效、背景音乐")
+    sep.add_argument("--format", choices=["wav", "mp3"], default="wav")
+    sep.add_argument("--sample-rate", choices=SEED_SAMPLE_RATES, default="44100")
+    sep.add_argument("--edition", choices=["doubao", "dola"], default="doubao")
+    add_common_task_args(sep, multi_out=True)
+
+    dub = commands.add_parser("dub", help="使用 Seed Audio 1.5 将中/英文视频翻配为 30 种目标语言（保留声纹与环境声）")
+    dub.add_argument("--video", type=Path, required=True, help="带清晰人声的源视频（mp4/mov）")
+    dub.add_argument("--target-language", required=True, choices=DUB_LANGUAGES)
+    dub.add_argument("--dialogue-enhancement", choices=["off", "low", "medium", "high"], default="off")
+    dub.add_argument("--subtitle", type=Path, help="可选目标语言 .srt 字幕文件")
+    dub.add_argument("--audio-out", type=Path, help="同时下载翻配音轨到此路径")
+    dub.add_argument("--proxy", action="store_true", help="自动压缩为 720p <50MB 代理视频后再上传")
+    dub.add_argument("--edition", choices=["doubao", "dola"], default="doubao")
+    add_common_task_args(dub)
+
+    tr = commands.add_parser("transcribe", help="使用 ZZAI whisper-1 同步转写音频/视频为字幕或时间戳 JSON")
+    tr.add_argument("--file", type=Path, required=True)
+    tr.add_argument("--format", choices=["verbose_json", "srt", "vtt", "json", "text"], default="verbose_json")
+    tr.add_argument("--language", help="可选语种代码，如 zh、en")
+    tr.add_argument("--prompt", help="可选提示词（专业术语/人名校准）")
+    tr.add_argument("--out", type=Path, required=True)
+
+    sp = commands.add_parser("split-audio", help="本地按静音区间把长音频切分为 3–15 秒片段供 H3 使用")
+    sp.add_argument("--audio", type=Path, required=True)
+    sp.add_argument("--out-dir", type=Path, required=True)
+    sp.add_argument("--min-sec", type=float, default=3.5)
+    sp.add_argument("--max-sec", type=float, default=13.5)
+    sp.add_argument("--noise-db", type=float, default=-35.0)
+    sp.add_argument("--silence-sec", type=float, default=0.25)
+    sp.add_argument("--format", choices=["wav", "mp3"], default="mp3")
+
+    scene = commands.add_parser("scene", help="生成或编辑带环境的主持人口播参考图")
+    scene.add_argument("--portrait", dest="image", type=Path, help="可选主持人参考图；省略时直接文生图")
     scene.add_argument("--background", type=Path, help="可选的室内或外景参考图")
-    scene.add_argument("--prompt", required=True, help="描述要保留的形象、环境、光线和机位")
+    scene.add_argument("--prompt", required=True, help="描述人物、环境、光线和机位")
     scene.add_argument("--ratio", choices=["16:9", "9:16"], default="16:9")
     scene.add_argument("--resolution", choices=["1k", "2k", "4k"], default="2k")
-    video = commands.add_parser("video")
+    add_common_task_args(scene)
+
+    video = commands.add_parser("video", help="使用 minimax-h3-comfyui-max 生成口播人物视频片段")
     video.add_argument("--image", type=Path, required=True)
     video.add_argument("--audio", type=Path, required=True)
     video.add_argument("--prompt", required=True)
     video.add_argument("--seconds", type=int, choices=range(3, 16), required=True)
     video.add_argument("--ratio", choices=["16:9", "9:16"], default="16:9")
     video.add_argument("--resolution", choices=["480p", "608p", "768p", "896p", "1088p", "1280p", "1440p"], default="1088p")
-    resume = commands.add_parser("resume")
+    add_common_task_args(video)
+
+    wait_cmd = commands.add_parser("wait", help="并发轮询并下载多个 --no-wait 提交的任务状态文件")
+    wait_cmd.add_argument("states", nargs="+", type=Path)
+    wait_cmd.add_argument("--wait", type=int, default=1800)
+
+    resume = commands.add_parser("resume", help="按任务 ID 恢复轮询和下载（支持全部音频/分轨/图片/视频模型）")
     resume.add_argument("kind", choices=["audio", "image", "video"])
     resume.add_argument("task_id")
-    for command in (tts, scene, video, resume):
-        command.add_argument("--out", type=Path, required=True)
-        command.add_argument("--state", type=Path, required=True)
-        command.add_argument("--wait", type=int, default=1200)
+    resume.add_argument("--model", help="可选模型名，不传时沿用状态文件记录")
+    resume.add_argument("--out", type=Path)
+    resume.add_argument("--out-dir", type=Path, help="恢复分轨任务时使用")
+    resume.add_argument("--audio-out", type=Path)
+    resume.add_argument("--state", type=Path, required=True)
+    resume.add_argument("--wait", type=int, default=1200)
+
     args = parser.parse_args()
+
+    if args.command == "doctor":
+        run_doctor(as_json=args.json)
+        return
+
+    if args.command == "split-audio":
+        run_split_audio(args)
+        return
+
     if args.command == "voices":
         path = Path(__file__).resolve().parent.parent / "references" / "doubao-voices.json"
         catalog = json.loads(path.read_text(encoding="utf-8"))
         language = (args.language or "").lower()
         query = (args.query or "").strip().casefold()
         matches = [
-            voice for voice in catalog
-            if (not args.gender or voice["gender"] == args.gender)
-            and (not language or voice["language"] == language or voice["language"].startswith(language + "-"))
-            and any(query in voice[field].casefold() for field in ("name", "speaker", "use"))
+            v for v in catalog
+            if (not args.gender or v["gender"] == args.gender)
+            and (not language or v["language"] == language or v["language"].startswith(language + "-"))
+            and any(query in v[f].casefold() for f in ("name", "speaker", "use"))
         ]
         if args.json:
             print(json.dumps(matches, ensure_ascii=False, indent=2))
         else:
             labels = {"tested_on_zzai": "ZZAI 已实测", "zzai_doc_example": "ZZAI 文档示例"}
-            for voice in matches:
-                status = labels.get(voice.get("zzai_status"), "火山官方预设")
-                fields = [voice[key] for key in ("name", "gender", "language", "speaker", "use")]
-                print(*fields, status, sep="\t")
+            for v in matches:
+                status = labels.get(v.get("zzai_status"), "火山官方预设")
+                print(*(v[k] for k in ("name", "gender", "language", "speaker", "use")), status, sep="\t")
             if not matches:
                 print("没有匹配的内置音色。可调整筛选条件或查看火山官方音色表。")
         return
+
     key_headers()
-    if args.command == "doctor":
-        print("ZHENZHEN_API_KEY 已配置。")
+
+    if args.command == "transcribe":
+        run_transcribe(args)
         return
-    if args.out.resolve() == args.state.resolve():
-        raise ValueError("媒体输出和任务状态须使用不同路径。")
-    if args.out.exists() and not args.state.exists():
-        raise ValueError("媒体输出已存在，请使用新的 --out 路径。")
+
+    if args.command == "wait":
+        poll_batch(args.states, args.wait)
+        return
+
+    if args.command == "resume":
+        args.state.parent.mkdir(parents=True, exist_ok=True)
+        state = json.loads(args.state.read_text(encoding="utf-8")) if args.state.exists() else {}
+        if state.get("task_id", args.task_id) != args.task_id:
+            raise ValueError("状态文件关联了另一个任务。")
+        default_model = {"audio": TTS, "image": SCENE, "video": VIDEO}[args.kind]
+        model = args.model or state.get("model") or default_model
+        state.update(kind=args.kind, task_id=args.task_id, model=model)
+        if args.out_dir:
+            state.update(output_mode="stems", out_dir=str(args.out_dir))
+        elif args.out:
+            state.update(output_mode="single", out=str(args.out))
+        if args.audio_out:
+            state["audio_out"] = str(args.audio_out)
+        if state.get("output_mode", "single") == "single" and not state.get("out"):
+            raise ValueError("请提供 --out（分轨任务请提供 --out-dir）。")
+        atomic_json(args.state, state)
+        poll(state, args.state, args.wait)
+        return
+
+    # Common single-output collision guards
+    if hasattr(args, "out") and args.out is not None:
+        if args.out.resolve() == args.state.resolve():
+            raise ValueError("媒体输出和任务状态须使用不同路径。")
+        if args.out.exists() and not args.state.exists():
+            raise ValueError("媒体输出已存在，请使用新的 --out 路径。")
+
     if args.command == "tts":
-        if not 1 <= len(args.text.strip()) <= 10000 or not -50 <= args.rate <= 100:
-            raise ValueError("请检查文本长度和 speech_rate。")
-        metadata = {"speaker": args.speaker, "format": "mp3", "sample_rate": "24000",
-                    "speech_rate": args.rate, "enable_subtitle": False}
+        if not 1 <= len(args.text.strip()) <= 10000:
+            raise ValueError("TTS 文本长度须在 1–10000 字符之间。")
+        if not -50 <= args.rate <= 100 or not -50 <= args.loudness <= 100 or not -12 <= args.pitch <= 12:
+            raise ValueError("请检查 speech_rate (-50..100)、loudness (-50..100)、pitch (-12..12)。")
+        metadata = {
+            "speaker": args.speaker,
+            "format": args.format,
+            "sample_rate": args.sample_rate,
+            "speech_rate": args.rate,
+            "loudness_rate": args.loudness,
+            "pitch": args.pitch,
+            "enable_subtitle": bool(args.enable_subtitle),
+        }
+        if args.silence_ms:
+            metadata["silence_duration"] = args.silence_ms
         if args.instruction:
             if len(args.instruction) > 500:
                 raise ValueError("语音指令最长 500 字符。")
             metadata["context_texts"] = args.instruction
         if args.language:
             metadata["explicit_language"] = args.language
-        run_task("audio", {"model": TTS, "prompt": args.text, "metadata": metadata}, {}, args)
+        if args.section_id:
+            metadata["section_id"] = args.section_id
+        extra = {"output_mode": "single", "out": str(args.out)}
+        if args.subtitle_out:
+            extra["subtitle_out"] = str(args.subtitle_out)
+        run_task("audio", {"model": TTS, "prompt": args.text, "metadata": metadata}, {}, args.state, extra, wait=args.wait, no_wait=args.no_wait)
+
+    elif args.command == "seed-audio":
+        prompt = args.prompt.strip()
+        if not 1 <= len(prompt) <= 5000:
+            raise ValueError("Seed Audio 1.5 prompt 须在 1–5000 字符之间。")
+        if args.image and args.audios:
+            raise ValueError("Seed Audio 1.5 的参考图与参考音频不能同时使用。")
+        if args.audios and len(args.audios) > 6:
+            raise ValueError("参考音频最多 6 条。")
+        if not -50 <= args.rate <= 100 or not -50 <= args.loudness <= 100 or not -12 <= args.pitch <= 12:
+            raise ValueError("请检查 rate/loudness/pitch 范围。")
+        inputs = {}
+        if args.image:
+            inputs["image"] = media_hash(args.image, IMAGE_TYPES, SEED_IMAGE_LIMIT)
+        if args.audios:
+            inputs["audios"] = [media_hash(p, SEED_AUDIO_REF_TYPES, SEED_AUDIO_REF_LIMIT) for p in args.audios]
+        sample_rate = "48000" if args.format == "ogg_opus" else args.sample_rate
+        metadata = {
+            "format": args.format,
+            "sample_rate": sample_rate,
+            "speech_rate": args.rate,
+            "loudness_rate": args.loudness,
+            "pitch_rate": args.pitch,
+        }
+        payload = {"model": SEED_AUDIO_MODELS[args.edition]["generate"], "prompt": prompt, "metadata": metadata}
+
+        def do_upload(p):
+            if args.image:
+                p["images"] = [upload(args.image, SEED_IMAGE_LIMIT)]
+            if args.audios:
+                p["metadata"]["audio_urls"] = [upload(a, SEED_AUDIO_REF_LIMIT) for a in args.audios]
+
+        run_task("audio", payload, inputs, args.state, {"output_mode": "single", "out": str(args.out)},
+                 upload_fn=do_upload, wait=args.wait, no_wait=args.no_wait)
+
+    elif args.command == "voiceover":
+        prompt = args.prompt.strip()
+        if not 1 <= len(prompt) <= 5000:
+            raise ValueError("voiceover prompt 须为非空完整台词（≤5000 字符）。")
+        if args.audios and len(args.audios) > 6:
+            raise ValueError("音色参考音频最多 6 条。")
+        video_path = args.video
+        if not video_path.is_file() or video_path.suffix.lower() not in VIDEO_TYPES:
+            raise ValueError("参考视频须为存在的 mp4 或 mov 文件。")
+        inputs = {"video": file_sha256(video_path), "proxy": bool(args.proxy)}
+        if args.audios:
+            inputs["audios"] = [media_hash(p, SEED_AUDIO_REF_TYPES, SEED_AUDIO_REF_LIMIT) for p in args.audios]
+        sample_rate = "48000" if args.format == "ogg_opus" else args.sample_rate
+        metadata = {
+            "format": args.format,
+            "sample_rate": sample_rate,
+            "speech_rate": args.rate,
+            "loudness_rate": args.loudness,
+            "pitch_rate": args.pitch,
+        }
+        payload = {"model": SEED_AUDIO_MODELS[args.edition]["voiceover"], "prompt": prompt, "metadata": metadata}
+
+        def do_upload(p):
+            src = video_path
+            tmp_proxy = None
+            if args.proxy or src.stat().st_size > UPLOAD_LIMIT:
+                tmp_proxy = args.state.with_name(args.state.stem + ".proxy.mp4")
+                make_video_proxy(src, tmp_proxy)
+                src = tmp_proxy
+            try:
+                p["metadata"]["video_url"] = upload(src, UPLOAD_LIMIT)
+            finally:
+                if tmp_proxy:
+                    tmp_proxy.unlink(missing_ok=True)
+            if args.audios:
+                p["metadata"]["audio_urls"] = [upload(a, SEED_AUDIO_REF_LIMIT) for a in args.audios]
+
+        run_task("audio", payload, inputs, args.state, {"output_mode": "single", "out": str(args.out)},
+                 upload_fn=do_upload, wait=args.wait, no_wait=args.no_wait)
+
+    elif args.command == "separate":
+        prompt = args.prompt.strip()
+        if not prompt:
+            raise ValueError("请通过 --prompt 描述要分出的音轨。")
+        inputs = {"audio": media_hash(args.audio, SEED_AUDIO_REF_TYPES, UPLOAD_LIMIT)}
+        metadata = {"format": args.format, "sample_rate": args.sample_rate}
+        payload = {"model": SEED_AUDIO_MODELS[args.edition]["separation"], "prompt": prompt, "metadata": metadata}
+
+        def do_upload(p):
+            p["metadata"]["audio_urls"] = [upload(args.audio, UPLOAD_LIMIT)]
+
+        extra = {"output_mode": "stems", "out_dir": str(args.out_dir), "format": args.format}
+        run_task("audio", payload, inputs, args.state, extra, upload_fn=do_upload, wait=args.wait, no_wait=args.no_wait)
+
+    elif args.command == "dub":
+        video_path = args.video
+        if not video_path.is_file() or video_path.suffix.lower() not in VIDEO_TYPES:
+            raise ValueError("翻配源视频须为存在的 mp4 或 mov 文件。")
+        if args.out.resolve() == video_path.resolve():
+            raise ValueError("翻配输出路径须与源视频不同。")
+        inputs = {"video": file_sha256(video_path), "proxy": bool(args.proxy)}
+        if args.subtitle:
+            inputs["subtitle"] = media_hash(args.subtitle, {".srt"}, 5 * 1024**2)
+        metadata = {
+            "target_language": args.target_language,
+            "dialogue_enhancement": args.dialogue_enhancement,
+        }
+        payload = {"model": SEED_AUDIO_MODELS[args.edition]["dubbing"], "metadata": metadata}
+
+        def do_upload(p):
+            src = video_path
+            tmp_proxy = None
+            if args.proxy or src.stat().st_size > UPLOAD_LIMIT:
+                tmp_proxy = args.state.with_name(args.state.stem + ".proxy.mp4")
+                make_video_proxy(src, tmp_proxy)
+                src = tmp_proxy
+            try:
+                p["metadata"]["video_url"] = upload(src, UPLOAD_LIMIT)
+            finally:
+                if tmp_proxy:
+                    tmp_proxy.unlink(missing_ok=True)
+            if args.subtitle:
+                p["metadata"]["custom_subtitle_url"] = upload(args.subtitle, 5 * 1024**2)
+
+        extra = {"output_mode": "single", "out": str(args.out)}
+        if args.audio_out:
+            extra["audio_out"] = str(args.audio_out)
+        run_task("video", payload, inputs, args.state, extra, upload_fn=do_upload, wait=args.wait, no_wait=args.no_wait)
+
     elif args.command == "scene":
-        reference_paths = [args.image]
+        reference_paths = []
+        if args.image:
+            reference_paths.append(args.image)
         if args.background:
             reference_paths.append(args.background)
-        if any(path.resolve() in {args.out.resolve(), args.state.resolve()} for path in reference_paths):
+        if any(p.resolve() in {args.out.resolve(), args.state.resolve()} for p in reference_paths):
             raise ValueError("场景图和状态的输出路径须与参考图路径不同。")
         if not args.prompt.strip() or args.out.suffix.lower() != ".png":
-            raise ValueError("请提供场景编辑描述，并使用 .png 输出路径。")
-        inputs = {"images": [media_hash(path, IMAGE_TYPES, IMAGE_LIMIT) for path in reference_paths]}
-        payload = {"model": SCENE, "prompt": args.prompt, "size": args.ratio,
-                   "resolution": args.resolution, "quality": "high", "output_format": "png", "n": 1}
-        run_task("image", payload, inputs, args)
+            raise ValueError("请提供场景描述，并使用 .png 输出路径。")
+        inputs = {"images": [media_hash(p, IMAGE_TYPES, IMAGE_LIMIT) for p in reference_paths]}
+        payload = {
+            "model": SCENE,
+            "prompt": args.prompt,
+            "size": args.ratio,
+            "resolution": args.resolution,
+            "quality": "high",
+            "output_format": "png",
+            "n": 1,
+        }
+
+        def do_upload(p):
+            if reference_paths:
+                p["images"] = [upload(path, IMAGE_LIMIT) for path in reference_paths]
+
+        run_task("image", payload, inputs, args.state, {"output_mode": "single", "out": str(args.out)},
+                 upload_fn=do_upload if reference_paths else None, wait=args.wait, no_wait=args.no_wait)
+
     elif args.command == "video":
         if args.out.resolve() in (args.audio.resolve(), args.image.resolve()):
             raise ValueError("媒体输出须与参考图及输入音频使用不同路径。")
         if not args.prompt.strip() or re.search(r"<\s*audio\b", args.prompt, flags=re.I):
             raise ValueError("请提供非空提示词，使用明文台词。此模型不接受 <Audio n> 标签。")
         pictures = re.findall(r"<\s*picture\s+(\d+)\s*>", args.prompt, flags=re.I)
-        if any(value != "1" for value in pictures):
+        if any(v != "1" for v in pictures):
             raise ValueError("这个命令只提交一张参考图，可使用 <Picture 1>。")
-        inputs = {"image": media_hash(args.image, IMAGE_TYPES, IMAGE_LIMIT),
-                  "audio": media_hash(args.audio, {".mp3", ".wav"}, 10 * 1024**2)}
-        payload = {"model": VIDEO, "prompt": args.prompt, "seconds": str(args.seconds),
-                   "metadata": {"resolution": args.resolution, "ratio": args.ratio}}
-        run_task("video", payload, inputs, args)
-    else:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.state.parent.mkdir(parents=True, exist_ok=True)
-        state = json.loads(args.state.read_text()) if args.state.exists() else {}
-        if state.get("task_id", args.task_id) != args.task_id:
-            raise ValueError("状态文件关联了另一个任务。")
-        model = {"audio": TTS, "image": SCENE, "video": VIDEO}[args.kind]
-        if state.get("model", model) != model:
-            raise ValueError("状态文件与音频或视频任务类型不匹配。")
-        state.update(task_id=args.task_id, model=model)
-        atomic_json(args.state, state)
-        poll(args.kind, args.task_id, args.out, args.state, state, args.wait)
+        inputs = {
+            "image": media_hash(args.image, IMAGE_TYPES, IMAGE_LIMIT),
+            "audio": media_hash(args.audio, {".mp3", ".wav"}, 10 * 1024**2),
+        }
+        payload = {
+            "model": VIDEO,
+            "prompt": args.prompt,
+            "seconds": str(args.seconds),
+            "metadata": {"resolution": args.resolution, "ratio": args.ratio},
+        }
+
+        def do_upload(p):
+            p["images"] = [upload(args.image, IMAGE_LIMIT)]
+            p["metadata"]["audio_urls"] = [upload(args.audio, 10 * 1024**2)]
+
+        run_task("video", payload, inputs, args.state, {"output_mode": "single", "out": str(args.out)},
+                 upload_fn=do_upload, wait=args.wait, no_wait=args.no_wait)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, ValueError, OSError) as error:
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(clean_error(str(error)))

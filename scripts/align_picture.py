@@ -11,15 +11,36 @@ from tempfile import TemporaryDirectory
 from compose import duration
 
 
-def align(source, plan, out):
+def probe_fps(source, fallback=30.0):
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "json", str(source)],
+            text=True,
+        )
+        stream = (json.loads(out).get("streams") or [{}])[0]
+        rate = stream.get("avg_frame_rate") or stream.get("r_frame_rate") or ""
+        if "/" in rate:
+            num, den = rate.split("/", 1)
+            val = float(num) / float(den)
+            if 10.0 <= val <= 120.0:
+                return round(val, 3)
+    except Exception:
+        pass
+    return fallback
+
+
+def align(source, plan, out, fps=None):
     if out.exists():
         raise ValueError("请选择新的输出路径。")
     config = json.loads(plan.read_text(encoding="utf-8"))
     anchors = [[float(pair[0]), float(pair[1])] for pair in config["anchors"]]
-    fps = 30
+    fps = float(fps or config.get("fps") or probe_fps(source, 30.0))
+    if not 10.0 <= fps <= 120.0:
+        raise ValueError("fps 须介于 10 到 120 之间。")
     if len(anchors) < 2 or anchors[0][1] != 0:
         raise ValueError("至少需要两组 [源视频秒, 目标秒]，目标从 0 开始。")
-    if any(not math.isfinite(time) or time < 0 for pair in anchors for time in pair):
+    if any(not math.isfinite(t) or t < 0 for pair in anchors for t in pair):
         raise ValueError("锚点时间必须为非负数。")
     if max(pair[0] for pair in anchors) > duration(source, "v:0") + 0.001:
         raise ValueError("源视频锚点超出视频时长。")
@@ -50,6 +71,7 @@ def align(source, plan, out):
                      f"trim=end_frame={pad_frames},setpts=PTS-STARTPTS{output}")
         outputs.append(output)
     graph.append(f"{''.join(outputs)}concat=n={len(intervals)}:v=1:a=0[v]")
+    out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as scratch:
         temp = Path(scratch) / out.name
         subprocess.run(
@@ -68,8 +90,9 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("plan", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--fps", type=float, help="可选输出帧率，默认自动读取源视频帧率")
     args = parser.parse_args()
     try:
-        align(args.source, args.plan, args.output)
+        align(args.source, args.plan, args.output, args.fps)
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")

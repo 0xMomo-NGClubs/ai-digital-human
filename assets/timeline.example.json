@@ -1,18 +1,37 @@
 {
   "title": "项目教程",
   "ratio": "16:9",
+  "jump_cut_zoom": 1.04,
+  "theme": {
+    "bg": "#0b1118",
+    "bg_glow": "#152538",
+    "card_bg": "#182434",
+    "accent": "#5eead4",
+    "accent_soft": "#99f6e4"
+  },
   "presenter_pip": {"ratio": "9:16", "side": "right", "focus": [0.5, 0.42]},
   "segments": [
-    {"video": "clip-01.mp4", "audio": "clip-01.mp3", "audio_offset": 0}
+    {"video": "clip-01.mp4", "audio": "clip-01.mp3", "audio_offset": 0, "label": "开场"}
   ],
   "cards": [
     {
       "start": 1.5,
-      "end": 4.0,
+      "end": 4.2,
+      "badge": "01 · 核心能力",
       "title": "完成第一步",
+      "subtitle": "一句话说明这一页的关键变化",
       "rows": [
-        {"title": "操作", "text": "放入本项目的真实操作要点"}
+        {"tag": "NEW", "title": "操作要点", "text": "放入本项目的真实步骤或卖点"}
       ]
     }
+  ],
+  "callouts": [
+    {"start": 0.2, "end": 4.2, "text": "LIVE · SEED AUDIO 1.5", "live": true}
+  ],
+  "subtitles": [
+    {"start": 0.1, "end": 4.2, "text": "示例字幕，可改为 captions.srt 或 whisper verbose_json 路径"}
+  ],
+  "audio_tracks": [
+    {"src": "stems/bgm.wav", "start": 0, "volume": 0.28, "duck_to": 0.14, "fade_in": 0.8, "fade_out": 1.2}
   ]
 }
