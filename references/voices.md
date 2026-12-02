@@ -22,12 +22,12 @@
 ## 查询和使用
 
 ```bash
-SKILL="$HOME/.codex/skills/zzai-digital-human"
+SKILL="$HOME/.codex/skills/ai-digital-human"
 python3 "$SKILL/scripts/zzai.py" voices --gender female --language zh --query 年轻
 python3 "$SKILL/scripts/zzai.py" voices --gender male --query 剧情角色 --json
 python3 "$SKILL/scripts/zzai.py" voices --language en
 ```
 
-查询可离线使用。将结果中的 `speaker` 复制到 [配音命令](zzai.md#单段示例)，再按具体台词设 `--language`。角色表保存角色名、`speaker`、实际语种、语速和表演指令。多语言项目想保留同一角色声线时，先用所选音色试听目标语种；若需要不同音色，明确记录其与角色、语种的对应关系。
+查询可离线使用。将结果中的 `speaker` 复制到 [配音命令](zzai.md#端到端示例)，再按具体台词设 `--language`。角色表保存角色名、`speaker`、实际语种、语速和表演指令。多语言项目想保留同一角色声线时，先用所选音色试听目标语种；若需要不同音色，明确记录其与角色、语种的对应关系。
 
 Vivi 2.0 的普通话已用于 ZZAI 实测样片。少年梓辛 2.0 是 ZZAI 文档中的请求示例。其余音色 ID 来自火山官方表，在当前 ZZAI 账户的可用性需在首次使用时试一条短句。若返回音色不可用，报出具体音色与接口结果，按用户的角色需求列出相近的候选。

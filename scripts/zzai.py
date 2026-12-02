@@ -37,6 +37,7 @@ SEED_AUDIO_MODELS = {
 }
 SPEAKER = "zh_female_vv_uranus_bigtts"
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp"}
+SEED_IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif", ".heic", ".heif"}
 AUDIO_TYPES = {".mp3", ".wav", ".flac"}
 SEED_AUDIO_REF_TYPES = {".mp3", ".wav"}
 VIDEO_TYPES = {".mp4", ".mov"}
@@ -45,6 +46,15 @@ UPLOAD_LIMIT = 50 * 1024**2
 IMAGE_LIMIT = 20 * 1024**2
 SEED_IMAGE_LIMIT = 10 * 1024**2
 SEED_AUDIO_REF_LIMIT = 15 * 1024**2
+SEED_VIDEO_MIN_PIXELS = 407696
+SEED_VIDEO_MAX_PIXELS = 2086876
+SEED_VIDEO_MIN_SEC = 4.0
+SEED_VIDEO_MAX_SEC = 360.0
+SEED_AUDIO_REF_MIN_SEC = 2.0
+SEED_AUDIO_REF_MAX_SEC = 30.0
+SEED_AUDIO_REF_TOTAL_MAX_SEC = 180.0
+SEED_SEPARATE_MIN_SEC = 2.0
+SEED_SEPARATE_MAX_SEC = 360.0
 DUB_LANGUAGES = (
     "zh", "en", "ja", "ko", "de", "fr", "pt-BR", "th", "id", "vi",
     "ms", "fil", "it", "ru", "nl", "pl", "tr", "sv", "es-ES", "es-MX",
@@ -52,6 +62,11 @@ DUB_LANGUAGES = (
 )
 EXTRA_MIMES = {
     ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".tiff": "image/tiff",
+    ".gif": "image/gif",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
     ".flac": "audio/flac",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
@@ -71,6 +86,10 @@ SEED_SAMPLE_RATES = ("8000", "16000", "24000", "32000", "44100", "48000")
 
 
 class TransientRequest(RuntimeError):
+    pass
+
+
+class ClientRequestError(RuntimeError):
     pass
 
 
@@ -105,7 +124,10 @@ def read_response(request, expect_json=True, timeout=120):
             return raw
     except HTTPError as error:
         detail = clean_error(error.read(2048).decode(errors="replace"))
-        error_type = TransientRequest if error.code in {408, 429} or error.code >= 500 else RuntimeError
+        if error.code in {408, 429} or error.code >= 500:
+            error_type = TransientRequest
+        else:
+            error_type = ClientRequestError
         raise error_type(f"HTTP {error.code}: {detail}") from None
     except (URLError, TimeoutError, OSError, ValueError) as error:
         raise TransientRequest(f"请求或响应异常（{type(error).__name__}）") from None
@@ -197,29 +219,174 @@ def ffprobe_json(path):
     return json.loads(out)
 
 
+def probe_duration(path):
+    meta = ffprobe_json(path)
+    fmt_dur = (meta.get("format") or {}).get("duration")
+    if fmt_dur is not None:
+        return float(fmt_dur)
+    for stream in meta.get("streams", []):
+        if stream.get("duration") is not None:
+            return float(stream["duration"])
+    raise ValueError(f"无法读取媒体时长：{path.name}")
+
+
+def parse_fps(value):
+    if not value or value == "0/0":
+        return 0.0
+    if "/" in str(value):
+        num, den = str(value).split("/", 1)
+        den_f = float(den)
+        return float(num) / den_f if den_f > 0 else 0.0
+    return float(value)
+
+
+def probe_video_meta(path):
+    meta = ffprobe_json(path)
+    vstream = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), None)
+    if not vstream:
+        raise ValueError(f"视频文件缺少视频轨：{path.name}")
+    w, h = int(vstream["width"]), int(vstream["height"])
+    fps = parse_fps(vstream.get("avg_frame_rate")) or parse_fps(vstream.get("r_frame_rate")) or 30.0
+    dur = float(vstream.get("duration") or (meta.get("format") or {}).get("duration") or 0.0)
+    return w, h, fps, dur
+
+
+def needs_seed_video_proxy(path, force_proxy=False):
+    """Validate Seed Audio 1.5 video limits and return (need_proxy, reason)."""
+    w, h, fps, dur = probe_video_meta(path)
+    if dur < SEED_VIDEO_MIN_SEC - 0.05 or dur > SEED_VIDEO_MAX_SEC + 0.5:
+        raise ValueError(
+            f"Seed Audio 1.5 视频时长须在 {int(SEED_VIDEO_MIN_SEC)} 秒–{int(SEED_VIDEO_MAX_SEC)} 秒之间"
+            f"（当前 {path.name} 为 {dur:.1f} 秒）。"
+        )
+    if force_proxy:
+        return True, "用户指定 --proxy"
+    size = path.stat().st_size
+    if size > UPLOAD_LIMIT:
+        return True, f"体积 {size / (1024**2):.1f}MB > 50MB"
+    pixels = w * h
+    if pixels > SEED_VIDEO_MAX_PIXELS:
+        return True, f"分辨率 {w}x{h}（{pixels} px）超过 Seed Audio 1.5 上限 {SEED_VIDEO_MAX_PIXELS} px（含 H3 1088p / 4K）"
+    if pixels < SEED_VIDEO_MIN_PIXELS:
+        return True, f"分辨率 {w}x{h} 低于下限 {SEED_VIDEO_MIN_PIXELS} px"
+    aspect = w / h if h else 0.0
+    if not 0.4 <= aspect <= 2.5:
+        raise ValueError(f"视频宽高比须在 0.4–2.5 之间（当前 {w}x{h} = {aspect:.2f}）。")
+    if not 12.0 <= fps <= 60.0:
+        return True, f"帧率 {fps:.1f} fps 超出 12–60 fps"
+    return False, ""
+
+
+def validate_seed_ref_audios(paths):
+    if len(paths) > 6:
+        raise ValueError("参考音频最多 6 条。")
+    hashes = []
+    total_dur = 0.0
+    for p in paths:
+        hashes.append(media_hash(p, SEED_AUDIO_REF_TYPES, SEED_AUDIO_REF_LIMIT))
+        dur = probe_duration(p)
+        if dur < SEED_AUDIO_REF_MIN_SEC - 0.1 or dur > SEED_AUDIO_REF_MAX_SEC + 0.5:
+            raise ValueError(f"参考音频 {p.name} 时长须在 2–30 秒之间（当前 {dur:.1f} 秒）。")
+        total_dur += dur
+    if total_dur > SEED_AUDIO_REF_TOTAL_MAX_SEC + 0.5:
+        raise ValueError(f"参考音频总时长不得超过 180 秒（当前 {total_dur:.1f} 秒）。")
+    return hashes
+
+
 def make_video_proxy(source, target):
-    """Transcode video to a ZZAI-compliant 720p H.264/AAC MP4 well below 50MB."""
+    """Transcode video to a ZZAI-compliant 720p H.264/AAC MP4 strictly below 50MB with matched A/V duration."""
     target.parent.mkdir(parents=True, exist_ok=True)
     meta = ffprobe_json(source)
     vstream = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), None)
     if not vstream:
         raise ValueError(f"视频文件缺少视频轨：{source.name}")
+    has_audio = any(s.get("codec_type") == "audio" for s in meta.get("streams", []))
     w, h = int(vstream["width"]), int(vstream["height"])
+    dur = float(vstream.get("duration") or (meta.get("format") or {}).get("duration") or 0.0)
     portrait = h > w
     scale = "720:-2" if portrait else "-2:720"
+    audio_kbps = 96 if dur > 210 else 128
+    # Keep total file comfortably under 44MB even for 6-minute videos
+    target_total_kbps = int((44 * 1024 * 8) / max(dur, 4.0))
+    max_v_kbps = max(350, min(2200, target_total_kbps - audio_kbps - 48))
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-i", str(source),
+        "-vf", f"scale={scale}:flags=lanczos",
+        "-r", "30",
+        "-c:v", "libx264", "-crf", "24", "-maxrate", f"{max_v_kbps}k", "-bufsize", f"{max_v_kbps * 2}k",
+        "-preset", "fast", "-pix_fmt", "yuv420p",
+    ]
+    if has_audio:
+        cmd += ["-af", "apad", "-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2", "-ar", "44100", "-shortest"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-movflags", "+faststart", str(target)]
+    subprocess.run(cmd, check=True)
+    return target
+
+
+def make_audio_proxy_mp3(source, target):
+    """Transcode >50MB audio (e.g. 6-minute 44.1kHz WAV) to compliant high-bitrate MP3 <45MB."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dur = probe_duration(source)
+    max_kbps = int((44 * 1024 * 8) / max(dur, 2.0))
+    bitrate = 320 if max_kbps >= 320 else (256 if max_kbps >= 256 else (192 if max_kbps >= 192 else 128))
     subprocess.run(
         [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
             "-i", str(source),
-            "-vf", f"scale={scale}:flags=lanczos",
-            "-r", "30",
-            "-c:v", "libx264", "-crf", "24", "-preset", "fast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
-            "-movflags", "+faststart", str(target),
+            "-c:a", "libmp3lame", "-b:a", f"{bitrate}k", "-ar", "44100",
+            str(target),
         ],
         check=True,
     )
     return target
+
+
+def resolve_prompt(prompt_arg, prompt_file_arg, max_len=5000, label="prompt"):
+    if prompt_arg and prompt_file_arg:
+        raise ValueError("不能同时传 --prompt 与 --prompt-file，请二选一。")
+    if prompt_file_arg is not None:
+        if not prompt_file_arg.is_file():
+            raise ValueError(f"找不到提示词文件：{prompt_file_arg}")
+        text = prompt_file_arg.read_text(encoding="utf-8").strip()
+    else:
+        text = (prompt_arg or "").strip()
+    if not 1 <= len(text) <= max_len:
+        raise ValueError(f"{label} 须在 1–{max_len} 字符之间（当前 {len(text)} 字符）。")
+    return text
+
+
+def download_audio_converted(url, dest_path):
+    """Download an audio URL, converting format via FFmpeg if dest_path suffix differs from remote URL."""
+    remote_ext = url_suffix(url, "")
+    dest_ext = dest_path.suffix.lower()
+    if not remote_ext or remote_ext == dest_ext or dest_ext not in {".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a"}:
+        return download(url, dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_tmp = dest_path.with_name(dest_path.stem + f".{uuid4().hex}.raw{remote_ext}")
+    conv_tmp = dest_path.with_name(dest_path.stem + f".{uuid4().hex}.conv{dest_ext}")
+    try:
+        download(url, raw_tmp)
+        codec = ["-c:a", "pcm_s16le"] if dest_ext == ".wav" else (
+            ["-c:a", "libmp3lame", "-q:a", "2"] if dest_ext == ".mp3" else []
+        )
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-i", str(raw_tmp), *codec, str(conv_tmp)],
+            check=True,
+        )
+        digest = file_sha256(conv_tmp)
+        try:
+            os.link(conv_tmp, dest_path)
+        except FileExistsError:
+            if not dest_path.is_file() or file_sha256(dest_path) != digest:
+                raise RuntimeError("音频输出路径已有不同内容，请更换 --audio-out 路径。") from None
+        return digest
+    finally:
+        raw_tmp.unlink(missing_ok=True)
+        conv_tmp.unlink(missing_ok=True)
 
 
 def download(url, path):
@@ -340,13 +507,17 @@ def save_task_outputs(data, state, state_path):
     dub_urls = content.get("audio_urls")
     if audio_out and isinstance(dub_urls, list) and dub_urls:
         audio_path = Path(audio_out)
-        audio_digest = download(dub_urls[0], audio_path)
+        audio_digest = download_audio_converted(dub_urls[0], audio_path)
         state["audio_output_sha256"] = audio_digest
 
     # Optional subtitle metadata if TTS returns it
     subtitles = content.get("subtitles") or data.get("subtitles")
-    if subtitles and state.get("subtitle_out"):
-        atomic_json(Path(state["subtitle_out"]), subtitles)
+    if state.get("subtitle_out"):
+        if subtitles:
+            atomic_json(Path(state["subtitle_out"]), subtitles)
+            state["has_subtitles"] = True
+        else:
+            state["has_subtitles"] = False
 
     atomic_json(state_path, state)
     print(out, flush=True)
@@ -363,11 +534,23 @@ def is_already_downloaded(state):
         )
     out = Path(state["out"])
     expected = state.get("output_sha256")
-    if out.is_file() and out.stat().st_size and expected:
-        if file_sha256(out) != expected:
-            raise ValueError("现有文件与已保存的任务结果不符，请使用新的 --out 路径恢复。")
-        return True
-    return False
+    if not (out.is_file() and out.stat().st_size and expected):
+        return False
+    if file_sha256(out) != expected:
+        raise ValueError("现有文件与已保存的任务结果不符，请使用新的 --out 路径恢复。")
+    audio_out = state.get("audio_out")
+    if audio_out:
+        audio_path = Path(audio_out)
+        expected_audio = state.get("audio_output_sha256")
+        if not (audio_path.is_file() and audio_path.stat().st_size):
+            return False
+        if expected_audio and file_sha256(audio_path) != expected_audio:
+            raise ValueError("现有翻配音轨与已保存结果不符，请更换 --audio-out 路径恢复。")
+    subtitle_out = state.get("subtitle_out")
+    if subtitle_out and state.get("has_subtitles") is True:
+        if not Path(subtitle_out).is_file():
+            return False
+    return True
 
 
 def poll_once(state, state_path):
@@ -498,6 +681,9 @@ def run_task(kind, payload, inputs, state_path, state_extra, upload_fn=None, wai
                 raise
         try:
             response = api(path, payload)
+        except ClientRequestError as error:
+            state_path.unlink(missing_ok=True)
+            raise RuntimeError(f"请求参数或权限被拒绝，未创建任务：{error}") from None
         except RuntimeError as error:
             raise RuntimeError(f"提交未取得任务 ID，保留状态文件。请先到 ZZAI 控制台核对。{error}") from None
         task_id = response.get("task_id") or response.get("id")
@@ -581,7 +767,22 @@ def run_transcribe(args):
         fields.append(("prompt", args.prompt))
     body, content_type = build_multipart(fields, [("file", args.file)])
     headers = {**key_headers(), "Content-Type": content_type}
-    raw = read_response(Request(API + "/v1/audio/transcriptions", data=body, headers=headers), expect_json=False, timeout=180)
+    raw = None
+    last_err = None
+    for attempt in range(3):
+        try:
+            raw = read_response(
+                Request(API + "/v1/audio/transcriptions", data=body, headers=headers),
+                expect_json=False,
+                timeout=180,
+            )
+            break
+        except TransientRequest as error:
+            last_err = error
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+    if raw is None:
+        raise last_err or RuntimeError("转写请求失败。")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.format in ("json", "verbose_json"):
         parsed = json.loads(raw.decode("utf-8"))
@@ -591,9 +792,46 @@ def run_transcribe(args):
     print(args.out)
 
 
+def load_transcript_cues(path):
+    """Load Whisper verbose_json or .srt transcript cues as [{start, end, text}]."""
+    if not path.is_file():
+        raise ValueError(f"找不到转写字幕文件：{path}")
+    if path.suffix.lower() == ".srt":
+        cues = []
+        blocks = re.split(r"\r?\n\r?\n+", path.read_text(encoding="utf-8").strip())
+        for block in blocks:
+            lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+            if len(lines) < 2:
+                continue
+            t_idx = 1 if "-->" in lines[1] else (0 if "-->" in lines[0] else -1)
+            if t_idx < 0:
+                continue
+            s_raw, e_raw = lines[t_idx].split("-->", 1)
+            m1 = re.match(r"(\d+):(\d+):(\d+)[,.](\d+)", s_raw.strip())
+            m2 = re.match(r"(\d+):(\d+):(\d+)[,.](\d+)", e_raw.strip())
+            if not m1 or not m2:
+                continue
+            start = int(m1[1]) * 3600 + int(m1[2]) * 60 + int(m1[3]) + int(m1[4].ljust(3, "0")[:3]) / 1000.0
+            end = int(m2[1]) * 3600 + int(m2[2]) * 60 + int(m2[3]) + int(m2[4].ljust(3, "0")[:3]) / 1000.0
+            text = " ".join(lines[t_idx + 1:]).strip()
+            if text:
+                cues.append({"start": start, "end": end, "text": text})
+        return cues
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and isinstance(raw.get("segments"), list):
+        raw = raw["segments"]
+    return [
+        {"start": float(item["start"]), "end": float(item["end"]), "text": str(item["text"]).strip()}
+        for item in raw
+        if str(item.get("text", "")).strip()
+    ]
+
+
 def run_split_audio(args):
     if not args.audio.is_file():
         raise ValueError(f"找不到音频文件：{args.audio}")
+    if args.min_sec <= 0 or args.max_sec <= args.min_sec:
+        raise ValueError("请确保 0 < --min-sec < --max-sec。")
     meta = ffprobe_json(args.audio)
     total = float(meta["format"]["duration"])
     proc = subprocess.run(
@@ -631,10 +869,20 @@ def run_split_audio(args):
         cuts.append(cut)
         cursor = cut
     if total - cuts[-1] < args.min_sec and len(cuts) > 1:
-        # Try rebalancing the last two segments if combined <= max_sec
+        # Try merging if combined <= max_sec; otherwise rebalance the last two segments evenly
         if total - cuts[-2] <= args.max_sec:
             cuts.pop()
+        else:
+            prev_cut = cuts[-2]
+            low = max(prev_cut + args.min_sec, total - args.max_sec)
+            high = min(prev_cut + args.max_sec, total - args.min_sec)
+            if low <= high:
+                mid_target = (prev_cut + total) / 2.0
+                rebal = [mid for _, _, mid in silences if low <= mid <= high]
+                cuts[-1] = min(rebal, key=lambda t: abs(t - mid_target)) if rebal else mid_target
     cuts.append(total)
+
+    transcript_cues = load_transcript_cues(args.transcript) if args.transcript else []
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ext = "." + args.format
@@ -645,24 +893,37 @@ def run_split_audio(args):
         subprocess.run(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-                "-ss", f"{start:.4f}", "-to", f"{end:.4f}", "-i", str(args.audio),
+                "-i", str(args.audio), "-ss", f"{start:.4f}", "-to", f"{end:.4f}",
                 *codec, str(out_file),
             ],
             check=True,
         )
-        chunks.append({
+        chunk_entry = {
             "index": idx,
             "start": round(start, 4),
             "end": round(end, 4),
             "duration": round(end - start, 4),
+            "recommended_h3_seconds": max(3, min(15, int((end - start) + 0.999))),
             "file": out_file.name,
             "path": str(out_file),
-        })
+        }
+        if transcript_cues:
+            matched = [
+                cue["text"] for cue in transcript_cues
+                if ((cue["start"] + cue["end"]) / 2.0) >= start - 0.05
+                and ((cue["start"] + cue["end"]) / 2.0) < end + 0.05
+            ]
+            chunk_entry["text"] = " ".join(matched).strip()
+        chunks.append(chunk_entry)
     manifest = args.out_dir / "chunks.json"
     atomic_json(manifest, {"source": str(args.audio), "total_duration": round(total, 4), "chunks": chunks})
     print(manifest)
     for item in chunks:
-        print(f"  clip-{item['index']:02d}: {item['start']:.2f}s - {item['end']:.2f}s ({item['duration']:.2f}s) -> {item['path']}")
+        text_preview = f"  | {item['text'][:40]}" if item.get("text") else ""
+        print(
+            f"  clip-{item['index']:02d}: {item['start']:.2f}s - {item['end']:.2f}s "
+            f"({item['duration']:.2f}s, H3={item['recommended_h3_seconds']}s) -> {item['path']}{text_preview}"
+        )
 
 
 def add_common_task_args(parser, multi_out=False):
@@ -699,15 +960,18 @@ def main():
     tts.add_argument("--silence-ms", type=int, default=0)
     tts.add_argument("--instruction")
     tts.add_argument("--language")
+    tts.add_argument("--dialect", choices=["dongbei", "shaanxi", "sichuan"], help="方言（仅 Vivi 音色支持）")
+    tts.add_argument("--disable-markdown-filter", action="store_true", help="开启 Markdown 过滤，朗读前去除 ** 等符号")
     tts.add_argument("--section-id", help="多轮会话 ID，连续段复用可保持连贯")
     tts.add_argument("--enable-subtitle", action="store_true")
     tts.add_argument("--subtitle-out", type=Path)
     add_common_task_args(tts)
 
-    seed = commands.add_parser("seed-audio", help="使用 Seed Audio 1.5 生成最长 6 分钟全场景音频（人声/音效/BGM/零样本克隆）")
-    seed.add_argument("--prompt", required=True, help="剧本与声景提示词，支持 [start:end] 时间戳与 @Audio1..6 引用（≤5000字）")
-    seed.add_argument("--audio", dest="audios", action="append", type=Path, help="参考音频（最多 6 条 wav/mp3，单条 2–30 秒）")
-    seed.add_argument("--image", type=Path, help="参考图（1 张，与 --audio 二选一）")
+    seed = commands.add_parser("seed-audio", help="使用 Seed Audio 1.5 生成最长 6 分钟全场景音频（人声/音效/BGM/零样本克隆/看图生声）")
+    seed.add_argument("--prompt", help="剧本与声景提示词，支持 [start:end] 时间戳与 @Audio1..6 引用（≤5000字）")
+    seed.add_argument("--prompt-file", type=Path, help="从 UTF-8 文本文件读取提示词（适合长剧本或 Cue 表）")
+    seed.add_argument("--audio", dest="audios", action="append", type=Path, help="参考音频（最多 6 条 wav/mp3，单条 2–30 秒，总计 ≤180 秒）")
+    seed.add_argument("--image", type=Path, help="参考图（1 张 ≤10MB，看图生声，与 --audio 二选一）")
     seed.add_argument("--format", choices=["wav", "mp3", "pcm", "ogg_opus"], default="wav")
     seed.add_argument("--sample-rate", choices=SEED_SAMPLE_RATES, default="44100")
     seed.add_argument("--rate", type=int, default=0)
@@ -717,33 +981,35 @@ def main():
     add_common_task_args(seed)
 
     vo = commands.add_parser("voiceover", help="使用 Seed Audio 1.5 按参考视频画面和节奏生成配音与声景")
-    vo.add_argument("--video", type=Path, required=True, help="参考视频（mp4/mov，4秒–6分钟，≤1080p）")
-    vo.add_argument("--prompt", required=True, help="必须包含完整台词，可结合音效/BGM描述")
+    vo.add_argument("--video", type=Path, required=True, help="参考视频（mp4/mov，4秒–6分钟；超像素/体积时自动压 720p 代理）")
+    vo.add_argument("--prompt", help="必须包含完整台词，可结合音效/BGM描述（≤5000字）")
+    vo.add_argument("--prompt-file", type=Path, help="从 UTF-8 文本文件读取完整台词与声景提示词")
     vo.add_argument("--audio", dest="audios", action="append", type=Path, help="可选最多 6 条音色参考音频")
     vo.add_argument("--format", choices=["wav", "mp3", "pcm", "ogg_opus"], default="wav")
     vo.add_argument("--sample-rate", choices=SEED_SAMPLE_RATES, default="44100")
     vo.add_argument("--rate", type=int, default=0)
     vo.add_argument("--loudness", type=int, default=0)
     vo.add_argument("--pitch", type=int, default=0)
-    vo.add_argument("--proxy", action="store_true", help="自动压缩为 720p <50MB 代理视频后再上传")
+    vo.add_argument("--proxy", action="store_true", help="强制压缩为 720p <50MB 代理视频后再上传")
     vo.add_argument("--edition", choices=["doubao", "dola"], default="doubao")
     add_common_task_args(vo)
 
-    sep = commands.add_parser("separate", help="使用 Seed Audio 1.5 将混合音频拆分为最多 6 条独立音轨")
-    sep.add_argument("--audio", type=Path, required=True, help="待分轨的混合音频（wav/mp3，2秒–6分钟）")
-    sep.add_argument("--prompt", required=True, help="描述要分出的音轨，如人声、音效、背景音乐")
+    sep = commands.add_parser("separate", help="使用 Seed Audio 1.5 将混合音频拆分为最多 6 条独立音轨（按源时长×音轨数计费）")
+    sep.add_argument("--audio", type=Path, required=True, help="待分轨的混合音频（wav/mp3，2秒–6分钟；>50MB 时自动转高码率 MP3 上传）")
+    sep.add_argument("--prompt", help="描述要分出的音轨，如人声、音效、背景音乐（建议只拆需要的 2–3 轨控费）")
+    sep.add_argument("--prompt-file", type=Path, help="从 UTF-8 文本文件读取分轨提示词")
     sep.add_argument("--format", choices=["wav", "mp3"], default="wav")
     sep.add_argument("--sample-rate", choices=SEED_SAMPLE_RATES, default="44100")
     sep.add_argument("--edition", choices=["doubao", "dola"], default="doubao")
     add_common_task_args(sep, multi_out=True)
 
     dub = commands.add_parser("dub", help="使用 Seed Audio 1.5 将中/英文视频翻配为 30 种目标语言（保留声纹与环境声）")
-    dub.add_argument("--video", type=Path, required=True, help="带清晰人声的源视频（mp4/mov）")
+    dub.add_argument("--video", type=Path, required=True, help="带清晰人声的源视频（mp4/mov；超像素/体积时自动压 720p 代理）")
     dub.add_argument("--target-language", required=True, choices=DUB_LANGUAGES)
     dub.add_argument("--dialogue-enhancement", choices=["off", "low", "medium", "high"], default="off")
     dub.add_argument("--subtitle", type=Path, help="可选目标语言 .srt 字幕文件")
-    dub.add_argument("--audio-out", type=Path, help="同时下载翻配音轨到此路径")
-    dub.add_argument("--proxy", action="store_true", help="自动压缩为 720p <50MB 代理视频后再上传")
+    dub.add_argument("--audio-out", type=Path, help="同时下载翻配音轨到此路径（后缀不同时自动转码匹配）")
+    dub.add_argument("--proxy", action="store_true", help="强制压缩为 720p <50MB 代理视频后再上传")
     dub.add_argument("--edition", choices=["doubao", "dola"], default="doubao")
     add_common_task_args(dub)
 
@@ -754,9 +1020,10 @@ def main():
     tr.add_argument("--prompt", help="可选提示词（专业术语/人名校准）")
     tr.add_argument("--out", type=Path, required=True)
 
-    sp = commands.add_parser("split-audio", help="本地按静音区间把长音频切分为 3–15 秒片段供 H3 使用")
+    sp = commands.add_parser("split-audio", help="本地按静音区间把长音频切分为 3–15 秒片段供 H3 使用（支持关联转写台词）")
     sp.add_argument("--audio", type=Path, required=True)
     sp.add_argument("--out-dir", type=Path, required=True)
+    sp.add_argument("--transcript", type=Path, help="可选 Whisper verbose_json 或 .srt，自动把对应台词写入 chunks.json")
     sp.add_argument("--min-sec", type=float, default=3.5)
     sp.add_argument("--max-sec", type=float, default=13.5)
     sp.add_argument("--noise-db", type=float, default=-35.0)
@@ -868,6 +1135,7 @@ def main():
             raise ValueError("TTS 文本长度须在 1–10000 字符之间。")
         if not -50 <= args.rate <= 100 or not -50 <= args.loudness <= 100 or not -12 <= args.pitch <= 12:
             raise ValueError("请检查 speech_rate (-50..100)、loudness (-50..100)、pitch (-12..12)。")
+        enable_sub = bool(args.enable_subtitle or args.subtitle_out)
         metadata = {
             "speaker": args.speaker,
             "format": args.format,
@@ -875,7 +1143,7 @@ def main():
             "speech_rate": args.rate,
             "loudness_rate": args.loudness,
             "pitch": args.pitch,
-            "enable_subtitle": bool(args.enable_subtitle),
+            "enable_subtitle": enable_sub,
         }
         if args.silence_ms:
             metadata["silence_duration"] = args.silence_ms
@@ -885,6 +1153,10 @@ def main():
             metadata["context_texts"] = args.instruction
         if args.language:
             metadata["explicit_language"] = args.language
+        if args.dialect:
+            metadata["explicit_dialect"] = args.dialect
+        if args.disable_markdown_filter:
+            metadata["disable_markdown_filter"] = True
         if args.section_id:
             metadata["section_id"] = args.section_id
         extra = {"output_mode": "single", "out": str(args.out)}
@@ -893,20 +1165,16 @@ def main():
         run_task("audio", {"model": TTS, "prompt": args.text, "metadata": metadata}, {}, args.state, extra, wait=args.wait, no_wait=args.no_wait)
 
     elif args.command == "seed-audio":
-        prompt = args.prompt.strip()
-        if not 1 <= len(prompt) <= 5000:
-            raise ValueError("Seed Audio 1.5 prompt 须在 1–5000 字符之间。")
+        prompt = resolve_prompt(args.prompt, args.prompt_file, max_len=5000, label="Seed Audio 1.5 prompt")
         if args.image and args.audios:
             raise ValueError("Seed Audio 1.5 的参考图与参考音频不能同时使用。")
-        if args.audios and len(args.audios) > 6:
-            raise ValueError("参考音频最多 6 条。")
         if not -50 <= args.rate <= 100 or not -50 <= args.loudness <= 100 or not -12 <= args.pitch <= 12:
-            raise ValueError("请检查 rate/loudness/pitch 范围。")
+            raise ValueError("请检查 speech_rate (-50..100)、loudness (-50..100)、pitch (-12..12)。")
         inputs = {}
         if args.image:
-            inputs["image"] = media_hash(args.image, IMAGE_TYPES, SEED_IMAGE_LIMIT)
+            inputs["image"] = media_hash(args.image, SEED_IMAGE_TYPES, SEED_IMAGE_LIMIT)
         if args.audios:
-            inputs["audios"] = [media_hash(p, SEED_AUDIO_REF_TYPES, SEED_AUDIO_REF_LIMIT) for p in args.audios]
+            inputs["audios"] = validate_seed_ref_audios(args.audios)
         sample_rate = "48000" if args.format == "ogg_opus" else args.sample_rate
         metadata = {
             "format": args.format,
@@ -927,17 +1195,16 @@ def main():
                  upload_fn=do_upload, wait=args.wait, no_wait=args.no_wait)
 
     elif args.command == "voiceover":
-        prompt = args.prompt.strip()
-        if not 1 <= len(prompt) <= 5000:
-            raise ValueError("voiceover prompt 须为非空完整台词（≤5000 字符）。")
-        if args.audios and len(args.audios) > 6:
-            raise ValueError("音色参考音频最多 6 条。")
+        prompt = resolve_prompt(args.prompt, args.prompt_file, max_len=5000, label="voiceover prompt")
+        if not -50 <= args.rate <= 100 or not -50 <= args.loudness <= 100 or not -12 <= args.pitch <= 12:
+            raise ValueError("请检查 speech_rate (-50..100)、loudness (-50..100)、pitch (-12..12)。")
         video_path = args.video
         if not video_path.is_file() or video_path.suffix.lower() not in VIDEO_TYPES:
             raise ValueError("参考视频须为存在的 mp4 或 mov 文件。")
-        inputs = {"video": file_sha256(video_path), "proxy": bool(args.proxy)}
+        use_proxy, proxy_reason = needs_seed_video_proxy(video_path, force_proxy=args.proxy)
+        inputs = {"video": file_sha256(video_path), "proxy": bool(use_proxy)}
         if args.audios:
-            inputs["audios"] = [media_hash(p, SEED_AUDIO_REF_TYPES, SEED_AUDIO_REF_LIMIT) for p in args.audios]
+            inputs["audios"] = validate_seed_ref_audios(args.audios)
         sample_rate = "48000" if args.format == "ogg_opus" else args.sample_rate
         metadata = {
             "format": args.format,
@@ -951,7 +1218,8 @@ def main():
         def do_upload(p):
             src = video_path
             tmp_proxy = None
-            if args.proxy or src.stat().st_size > UPLOAD_LIMIT:
+            if use_proxy:
+                print(f"[auto-proxy] {proxy_reason}，自动转码为 720p 代理视频上传...", flush=True)
                 tmp_proxy = args.state.with_name(args.state.stem + ".proxy.mp4")
                 make_video_proxy(src, tmp_proxy)
                 src = tmp_proxy
@@ -967,15 +1235,34 @@ def main():
                  upload_fn=do_upload, wait=args.wait, no_wait=args.no_wait)
 
     elif args.command == "separate":
-        prompt = args.prompt.strip()
-        if not prompt:
-            raise ValueError("请通过 --prompt 描述要分出的音轨。")
-        inputs = {"audio": media_hash(args.audio, SEED_AUDIO_REF_TYPES, UPLOAD_LIMIT)}
+        prompt = resolve_prompt(args.prompt, args.prompt_file, max_len=5000, label="separate prompt")
+        if not args.audio.is_file() or args.audio.suffix.lower() not in SEED_AUDIO_REF_TYPES:
+            raise ValueError("待分轨音频须为存在的 wav 或 mp3 文件。")
+        sep_dur = probe_duration(args.audio)
+        if sep_dur < SEED_SEPARATE_MIN_SEC - 0.1 or sep_dur > SEED_SEPARATE_MAX_SEC + 0.5:
+            raise ValueError(f"待分轨音频时长须在 2 秒–6 分钟之间（当前 {sep_dur:.1f} 秒）。")
+        need_audio_proxy = args.audio.stat().st_size > UPLOAD_LIMIT
+        inputs = {"audio": file_sha256(args.audio), "audio_proxy": need_audio_proxy}
         metadata = {"format": args.format, "sample_rate": args.sample_rate}
         payload = {"model": SEED_AUDIO_MODELS[args.edition]["separation"], "prompt": prompt, "metadata": metadata}
 
         def do_upload(p):
-            p["metadata"]["audio_urls"] = [upload(args.audio, UPLOAD_LIMIT)]
+            src = args.audio
+            tmp_proxy = None
+            if need_audio_proxy:
+                print(
+                    f"[auto-proxy] {src.name} 为 {src.stat().st_size / (1024**2):.1f}MB (>50MB)，"
+                    "自动转为高码率 MP3 上传...",
+                    flush=True,
+                )
+                tmp_proxy = args.state.with_name(args.state.stem + ".proxy.mp3")
+                make_audio_proxy_mp3(src, tmp_proxy)
+                src = tmp_proxy
+            try:
+                p["metadata"]["audio_urls"] = [upload(src, UPLOAD_LIMIT)]
+            finally:
+                if tmp_proxy:
+                    tmp_proxy.unlink(missing_ok=True)
 
         extra = {"output_mode": "stems", "out_dir": str(args.out_dir), "format": args.format}
         run_task("audio", payload, inputs, args.state, extra, upload_fn=do_upload, wait=args.wait, no_wait=args.no_wait)
@@ -986,7 +1273,8 @@ def main():
             raise ValueError("翻配源视频须为存在的 mp4 或 mov 文件。")
         if args.out.resolve() == video_path.resolve():
             raise ValueError("翻配输出路径须与源视频不同。")
-        inputs = {"video": file_sha256(video_path), "proxy": bool(args.proxy)}
+        use_proxy, proxy_reason = needs_seed_video_proxy(video_path, force_proxy=args.proxy)
+        inputs = {"video": file_sha256(video_path), "proxy": bool(use_proxy)}
         if args.subtitle:
             inputs["subtitle"] = media_hash(args.subtitle, {".srt"}, 5 * 1024**2)
         metadata = {
@@ -998,7 +1286,8 @@ def main():
         def do_upload(p):
             src = video_path
             tmp_proxy = None
-            if args.proxy or src.stat().st_size > UPLOAD_LIMIT:
+            if use_proxy:
+                print(f"[auto-proxy] {proxy_reason}，自动转码为 720p 代理视频上传...", flush=True)
                 tmp_proxy = args.state.with_name(args.state.stem + ".proxy.mp4")
                 make_video_proxy(src, tmp_proxy)
                 src = tmp_proxy

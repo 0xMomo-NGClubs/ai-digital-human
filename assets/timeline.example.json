@@ -1,37 +1,105 @@
 {
-  "title": "项目教程",
+  "title": "Seed Audio 1.5 剧情与动效口播示例",
   "ratio": "16:9",
   "jump_cut_zoom": 1.04,
+  "master_limiter": -1.5,
+  "music_mood": "Modern cinematic tech-creator soundtrack with warm synth pulse, gentle build-up into reveal, clean underneath voiceover.",
   "theme": {
     "bg": "#0b1118",
     "bg_glow": "#152538",
     "card_bg": "#182434",
     "accent": "#5eead4",
-    "accent_soft": "#99f6e4"
+    "accent_soft": "#99f6e4",
+    "danger": "#fb7185"
   },
   "presenter_pip": {"ratio": "9:16", "side": "right", "focus": [0.5, 0.42]},
   "segments": [
-    {"video": "clip-01.mp4", "audio": "clip-01.mp3", "audio_offset": 0, "label": "开场"}
+    {
+      "video": "clip-01-host.mp4",
+      "audio": "clip-01-host.mp3",
+      "audio_offset": 0,
+      "camera": "push-in",
+      "speaker": "林序",
+      "role": "产品主理人",
+      "voice_ref": "@Audio1",
+      "script": "还在让数字人一动不动地站着念稿吗？今天我们直接把口播升级成有剧情、有对手戏的声画剧场。",
+      "subtitles": "clip-01.srt",
+      "label": "钩子开场"
+    },
+    {
+      "video": "clip-02-guest.mp4",
+      "audio": "clip-02-guest.mp3",
+      "transition": "whip",
+      "camera": "punch-in",
+      "speaker": "阿凯",
+      "role": "挑剔用户",
+      "voice_ref": "@Audio2",
+      "script": "等等，音色不会飘吗？录屏里的操作音效也要一条条手动对齐？",
+      "subtitles": "clip-02.srt",
+      "label": "对手戏质疑"
+    },
+    {
+      "image": "story-scene-broll.png",
+      "duration": 4.2,
+      "audio": "clip-03-vo.mp3",
+      "transition": "fade-black",
+      "camera": "pan-left",
+      "voice_ref": "@Audio1",
+      "script": "完全不用。Seed Audio 1.5 直接看画面配音，一次生成克隆解说、拟音和配乐，再一键分轨混音。",
+      "label": "剧情空镜B-roll"
+    }
   ],
   "cards": [
     {
-      "start": 1.5,
-      "end": 4.2,
-      "badge": "01 · 核心能力",
-      "title": "完成第一步",
-      "subtitle": "一句话说明这一页的关键变化",
-      "rows": [
-        {"tag": "NEW", "title": "操作要点", "text": "放入本项目的真实步骤或卖点"}
+      "type": "chapter",
+      "start": 0.2,
+      "end": 1.6,
+      "badge": "ACT 01 · 痛点现场",
+      "title": "告别僵硬念稿",
+      "subtitle": "从静态数字人到多角色声画剧场"
+    },
+    {
+      "start": 2.0,
+      "end": 5.2,
+      "badge": "01 · 核心突破",
+      "title": "Seed Audio 1.5 四维升级",
+      "metrics": [
+        {"value": "6 分钟", "label": "长篇连贯声景", "detail": "不再拼段跳情绪"},
+        {"value": "6 路声纹", "label": "零样本多角色", "detail": "自然对话与反差"},
+        {"value": "30 语种", "label": "跨语言翻配", "detail": "保留声纹与环境声"}
       ]
+    },
+    {
+      "start": 5.6,
+      "end": 9.2,
+      "badge": "02 · 方案对比",
+      "title": "传统口播 vs 声画剧场",
+      "compare": {
+        "left": {
+          "tag": "BEFORE",
+          "title": "传统数字人念稿",
+          "items": ["单人固定机位背稿", "干声乏味，缺少音效转场", "多语种出海重拍成本高"]
+        },
+        "right": {
+          "tag": "SEED AUDIO 1.5",
+          "title": "剧情动效口播",
+          "items": ["对手戏 + 空镜 B-roll + 运镜", "看画配音 + 自动分轨闪避", "30 语种翻配或回灌 H3 真口型"]
+        }
+      }
     }
   ],
+  "beats": [
+    {"start": 5.3, "duration": 0.9, "kicker": "PLOT TWIST", "text": "反转：一人撑起多角戏", "style": "impact"}
+  ],
   "callouts": [
-    {"start": 0.2, "end": 4.2, "text": "LIVE · SEED AUDIO 1.5", "live": true}
+    {"start": 0.4, "end": 9.2, "text": "SEED AUDIO 1.5 · CINEMATIC STUDIO", "live": true}
   ],
-  "subtitles": [
-    {"start": 0.1, "end": 4.2, "text": "示例字幕，可改为 captions.srt 或 whisper verbose_json 路径"}
-  ],
-  "audio_tracks": [
-    {"src": "stems/bgm.wav", "start": 0, "volume": 0.28, "duck_to": 0.14, "fade_in": 0.8, "fade_out": 1.2}
-  ]
+  "stems": {
+    "manifest": "stems/stems.json",
+    "bgm_volume": 0.28,
+    "duck_to": 0.14,
+    "sfx_volume": 0.85,
+    "fade_in": 0.8,
+    "fade_out": 1.2
+  }
 }

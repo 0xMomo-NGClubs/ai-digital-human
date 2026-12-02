@@ -19,7 +19,7 @@
 `scene` 调用 ZZAI 的 `zhenzhen-image-g-v2.6-lowprice` 图片编辑。第一张输入为人物；提供 `--background` 时，第二张为环境。命令的参考图及产物都在当前项目里管理。[ZZAI 场景参考图接口](https://www.zzai.app/docs/#image-g-v26-lowprice)
 
 ```bash
-SKILL="$HOME/.codex/skills/zzai-digital-human"
+SKILL="$HOME/.codex/skills/ai-digital-human"
 
 python3 "$SKILL/scripts/zzai.py" scene --portrait portrait.png \
   --ratio 16:9 --resolution 2k \
